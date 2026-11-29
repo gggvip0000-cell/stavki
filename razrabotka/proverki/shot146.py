@@ -24,8 +24,8 @@ with sync_playwright() as p:
         pg.goto(f'http://127.0.0.1:{port}/'); pg.wait_for_timeout(2500)
         tabs = pg.evaluate("[...document.querySelectorAll('.pvb')].map(x=>x.innerText.replace(/\\s+/g,' '))")
         print(w, tabs)
-        names = ['Одиночные · Олимп', 'Экспресс 2 ноги · Олимп', 'Экспресс 3 ноги · Олимп', 'Одиночные · PARI и Винлайн']
-        assert len(tabs) == 4 and all(t.startswith(n) and '📈' in t for t, n in zip(tabs, names)), tabs
+        names = ['Одиночные · Олимп', 'Экспресс 2 ноги · Олимп', 'Экспресс 3 ноги · Олимп']   # -148: Ф скрыт
+        assert len(tabs) == 3 and all(t.startswith(n) and '📈' in t for t, n in zip(tabs, names)), tabs
         assert not pg.query_selector('.gbtn')
         on0 = pg.evaluate("document.querySelector('.pvb.on').innerText")
         for i, n in enumerate(names):
@@ -44,8 +44,8 @@ with sync_playwright() as p:
                 assert 'Ставка' in tip and 'после налога' in tip
                 pg.screenshot(path=f'{out}/shot146_{w}_graf.png')
             pg.keyboard.press('Escape'); pg.wait_for_timeout(300)
-        pg.evaluate("document.querySelectorAll('.pvb')[3].click()"); pg.wait_for_timeout(1500)
-        pg.screenshot(path=f'{out}/shot146_{w}_F.png', full_page=False)
+        pg.evaluate("document.querySelectorAll('.pvb')[1].click()"); pg.wait_for_timeout(1500)
+        pg.screenshot(path=f'{out}/shot148_{w}_EB.png', full_page=False)
         pg.evaluate("document.querySelectorAll('.pvb')[0].click()"); pg.wait_for_timeout(1500)
         pg.screenshot(path=f'{out}/shot146_{w}_U.png', full_page=False)
         print('   ошибки', errs); assert not errs
