@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.11.29-148"
+VERSION = "2026.12.01-149"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -2434,22 +2434,87 @@ class OlimpFeed:
         self.cdet, self.cdet_ts, self.cdet_try = {}, {}, {}   # -110: роспись «УГЛ»-события, когда получена, когда пробовали
         self.hot = {}           # -120: id чемпионата / «УГЛ»-события → когда в нём нашлась ставка с перевесом
         self.stat = {'full_bytes': 0, 'full_events': 0, 'comp_fetches': 0, 'corner_details': 0}
+        self.page_api = []      # -149: адреса /api/, которые запрашивает сама страница Олимпа
+        self.bad_streak = 0     # -149: сколько ответов подряд пришло не данными (страница вместо json)
+        self.reload_ts = 0
+
+    def _on_request(self, req):
+        try:
+            u = req.url
+            if '/api/' in u and len(self.page_api) < 60 and u not in self.page_api:
+                self.page_api.append(u[:300])
+        except Exception:
+            pass
+
+    def api_bases(self):
+        """-149 (владелец 01.12: «не работает второй день» — с 30.11 ~10:30 на запрос /api/v4/0/line/… Олимп отвечает 200, но
+        не данными): другие возможные базы адреса данных — из запросов самой страницы (…/api/vN/…/line/, самые частые первыми)
+        и тот же путь на адресе, где сейчас открыта страница (если сайт переехал)"""
+        cnt = {}
+        for u in self.page_api:
+            m = re.search(r'^(https?://[^/?#]+/api/v\d+/[^/?#]+/line/)', u)
+            if m:
+                cnt[m.group(1)] = cnt.get(m.group(1), 0) + 1
+        out = sorted(cnt, key=lambda b: -cnt[b])
+        m = re.match(r'(https?://[^/?#]+)', self.page_url or '')
+        if m:
+            tail = re.sub(r'^https?://[^/?#]+', '', self.API)
+            out.append(m.group(1) + tail)
+        return [b for i, b in enumerate(out) if b != self.API and b not in out[:i]]
 
     def start(self, browser, timeout=90000):
         self.page = browser.new_page(locale='ru-RU')
+        self.page_api = []
+        self.page.on('request', self._on_request)
         self.page.goto(self.SITE, wait_until='domcontentloaded', timeout=timeout)
-        self.page.wait_for_timeout(4000)
+        self.page.wait_for_timeout(6000)
         self.page_url = self.page.url
-        if re.search(r'не робот|капч|captcha', self.page.inner_text('body')[:5000], re.I):
+        body = self.page.inner_text('body')[:5000]
+        self.stat.update(page_url=self.page_url, page_title=(self.page.title() or '')[:120], page_text=body[:300],
+                         page_api=self.page_api[:30])
+        if re.search(r'не робот|капч|captcha', body, re.I):
             self.blocked = True
             raise RuntimeError('сайт Олимпа показал проверку «вы не робот» — Олимп не читаем')
+        self.stat['api'] = self.API
+        self.stat['api_alt'] = self.api_bases()
         log('Олимп: сайт открыт')
 
     def get(self, path):
         r = self.page.evaluate(PAGE_FETCH_JS, self.API + path) or {}
+        t = r.get('t') or ''
         if r.get('s') != 200:
             raise RuntimeError(f"Олимп ответил {r.get('s')}: {str(r.get('t'))[:80]}")
-        return r.get('t') or ''
+        if not t.lstrip()[:1] in ('{', '['):
+            # -149: 200, но не данные (страница сайта, пусто, проверка) — пробуем те же данные по адресам, которые спрашивает
+            # сама страница; ответил данными — дальше берём оттуда. Нет — что именно пришло, в отчёт; 3 раза подряд —
+            # страница Олимпа открывается заново (не чаще раза в 10 мин)
+            for base in self.api_bases()[:3]:
+                r2 = self.page.evaluate(PAGE_FETCH_JS, base + path) or {}
+                t2 = r2.get('t') or ''
+                if r2.get('s') == 200 and t2.lstrip()[:1] in ('{', '['):
+                    log(f'Олимп: адрес данных сменился — {self.API} → {base}')
+                    self.stat['api_switch'] = {'ts': now_str(), 'from': self.API, 'to': base}
+                    self.API = self.stat['api'] = base
+                    self.bad_streak = 0
+                    return t2
+            self.bad_streak += 1
+            self.stat['bad'] = {'ts': now_str(), 'url': (self.API + path)[:200], 'len': len(t), 'head': t[:400],
+                                'streak': self.bad_streak}
+            if self.bad_streak >= 3 and time.time() - self.reload_ts > 600:
+                self.reload_ts = time.time()
+                self.page_api = []
+                try:
+                    self.page.goto(self.SITE, wait_until='domcontentloaded', timeout=60000)
+                    self.page.wait_for_timeout(6000)
+                    self.page_url = self.page.url
+                    self.stat.update(page_url=self.page_url, page_api=self.page_api[:30], api_alt=self.api_bases(),
+                                     reloaded=now_str())
+                except Exception as e:
+                    self.stat['reload_error'] = str(e).splitlines()[0][:200]
+            head = re.sub(r'\s+', ' ', t[:60]) or 'пусто'
+            raise RuntimeError(f'Олимп ответил не данными ({len(t)} байт: «{head}»)')
+        self.bad_streak = 0
+        return t
 
     def take(self, evs, now):
         for e in evs:
@@ -5793,6 +5858,12 @@ class Collector:
                 self.extra_pause = max(0.0, self.extra_pause - 0.5)
         self.busy_log = [t for t in self.busy_log if now - t < 600]
         if errors:
+            # -149: образец неудачных ответов — в отчёт (01.12 «все запросы пакета не удались» без причины)
+            bad = [(u, by_url[u]) for u in urls if by_url[u].get('status') != 200][:3]
+            STATE.status['batch_diag'] = {'ts': now_str(), 'errors': errors, 'total': len(urls), 'last_err': last_err,
+                                          'samples': [{'url': u[:160], 'status': r.get('status'),
+                                                       'head': str(r.get('text'))[:200]} for u, r in bad]}
+            self.batch_last_err = last_err
             add_error(f'{errors} из {len(urls)} запросов не удались (после повтора): {last_err}', 'odds.ru пакет')
         else:
             clear_error('odds.ru пакет')
@@ -6132,7 +6203,7 @@ class Collector:
                                 mm['last_update'] = time.time()   # не застревать на одних и тех же матчах
                     raise
                 if errs == total:
-                    raise RuntimeError('все запросы пакета не удались')
+                    raise RuntimeError('odds.ru: все запросы пакета не удались — ' + getattr(self, 'batch_last_err', ''))
                 self.ever_ok = True
                 n_cycle += len(ms)
                 time.sleep(self.cfg['pause_between_requests'] + self.extra_pause)
