@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.01-150"
+VERSION = "2026.12.01-151"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -2439,6 +2439,8 @@ class OlimpFeed:
         self.reload_ts = 0
         self.bad_until = 0      # -150: старый адрес не отвечает данными — спрашивать его раз в 5 мин, не каждые 5 с
         self.net = []           # -150: все запросы данных страницы (xhr/fetch) — откуда новый сайт берёт линию
+        self.samples = {}       # -151: ПОЛНЫЕ ответы platform-api нового сайта (по одному на вид запроса) — для нового чтения
+        self.event_visit = None # -151: страница одного матча — какие запросы она делает (роспись всех рынков)
         self.ws = []            # -150: websocket страницы и первые кадры
 
     def _on_request(self, req):
@@ -2472,6 +2474,19 @@ class OlimpFeed:
             except Exception as e:
                 rec['err'] = str(e)[:80]
             self.net.append(rec)
+            # -151: полный образец каждого вида запроса platform-api (отчёт 01.12 20:22: линия теперь — /platform-api/v2/events,
+            # справочник рынков — /platform-api/markets; по 600 знакам формат не понять)
+            try:
+                if ('platform-api' in u and 'json' in rec['ctype'] and resp.status == 200
+                        and not re.search(r'logos|promotions|partners|appbar|currencies|countries|entity-tags|profiles|marketing|'
+                                          r'media|url-metadata|hot-probabilities', u)):
+                    path = u.split('?')[0]
+                    key = path + ('#t' if 'tournament-ids' in u else '') + ('#e' if 'event-ids' in u else '')
+                    if key not in self.samples and len(self.samples) < 25:
+                        t = resp.text()
+                        self.samples[key] = {'url': u[:1000], 'len': len(t), 'text': t[:1500000]}
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -2515,8 +2530,32 @@ class OlimpFeed:
         except Exception:
             title = ''
         self.stat.update(page_url=self.page_url, page_title=title, page_text=body[:300], page_api=self.page_api[:30],
-                         api_alt=self.api_bases(), net=self.net, ws=self.ws, opened=now_str())
+                         api_alt=self.api_bases(), net=self.net, ws=self.ws, opened=now_str(), samples=self.samples)
+        if self.event_visit is None:
+            self.visit_event()
         return body
+
+    def visit_event(self):
+        """-151: один раз открыть страницу одного матча новой линии (самая длинная ссылка /line/football-…/…/…) — её запросы
+        (роспись матча со всеми рынками, угловые) в отчёт; потом вернуться на линию"""
+        self.event_visit = {'ts': now_str()}
+        try:
+            hrefs = self.page.eval_on_selector_all('a[href*="/line/"]', 'els => els.map(e => e.getAttribute("href"))') or []
+            hrefs = [h for h in hrefs if h and re.search(r'/line/[^/]+/[^/]+/[^/]+', h)]
+            self.event_visit['links'] = hrefs[:10]
+            if not hrefs:
+                return
+            href = max(hrefs, key=len)
+            n0 = len(self.net)
+            self.page.goto(urllib.parse.urljoin(self.page.url, href), wait_until='commit', timeout=60000)
+            self.page.wait_for_timeout(15000)
+            self.event_visit.update(url=self.page.url, net=self.net[n0:n0 + 60],
+                                    text=(self.page.inner_text('body') or '')[:1500])
+            self.page.goto(self.SITE, wait_until='commit', timeout=60000)
+            self.page.wait_for_timeout(8000)
+        except Exception as e:
+            self.event_visit['error'] = str(e).splitlines()[0][:200]
+        self.stat['event_visit'] = self.event_visit
 
     def api_bases(self):
         """-149 (владелец 01.12: «не работает второй день» — с 30.11 ~10:30 на запрос /api/v4/0/line/… Олимп отвечает 200, но
@@ -3280,8 +3319,8 @@ td,th{padding:4px 16px 4px 8px;border-bottom:1px solid #222c38;font-size:13px;te
 <label>кф до <input id="mx" type="number" step="0.5" value="4"></label>
 <span class="st" id="st">загрузка…</span></header>
 <div id="pop"></div><main><div id="paper"></div><div id="cols"></div>
-<details><summary>Подробнее: работа программы, маржа контор, разведка, Telegram</summary>
-<p><a class="rbtn" id="rbtn" href="/api/report" download onclick="return dlReport(event)">Скачать отчёт для разработки</a> <span id="rprog" class="rprog"></span> <span class="st">— файл otchet_….zip появится в «Загрузках»; пришлите его в чат Claude</span></p>
+<details><summary>Настройки: Telegram, вход с телефона, автозапуск, отчёт для разработки</summary>
+<p><a class="rbtn" id="rbtn" href="/api/report" download onclick="return dlReport(event)">Скачать отчёт для разработки</a> <span id="rprog" class="rprog"></span></p>
 <p class="st">Telegram: <span id="tgst">—</span><span id="tgform"> · ключ бота из @BotFather: <input id="tgkey" style="width:340px">
 <button class="lbtn" onclick="tgc()">Подключить Telegram</button></span></p>
 <p class="st">Вход с телефона: <span id="phst">—</span><span id="phform"> · пароль (от 10 знаков): <input id="phpass" type="password" style="width:200px">
@@ -3332,12 +3371,11 @@ async function tick(){
   else if(s.update_available)u.innerHTML='<button class="ubtn" onclick="startUpdate(\''+s.update_available+'\')">Обновить до версии '+s.update_available+'</button>';
   else u.innerHTML='<span class="ver">версия '+s.version+'</span> <button class="lbtn" onclick="post(\'/api/check_update\');this.textContent=\'проверяю…\'">проверить обновления</button>';
   if(!s.restarting&&!updating&&UPDT){UPDT=0;try{localStorage.removeItem('updt')}catch(e){}}
-  let st='обновлено '+s.now+' · матчей в работе '+s.tracked;
-  const pf=s.feeds&&s.feeds['Pinnacle'];
-  if(pf&&pf.last_ok&&(Date.now()/1000-pf.last_ok)<120)st+=' · <span class="pos">честная цена: Pinnacle с его сайта, сопоставлено матчей '+pf.matched+'</span>';
-  else if(!pf||(!pf.last_ok&&!pf.error))st+=' · Pinnacle: подключаюсь…';
-  else st+=' · <span class="bad">Pinnacle не отвечает'+(pf&&pf.error?': '+pf.error:'')+' — проверьте, включён ли VPN</span>';
-  if(s.errors.length)st+=' · <span class="bad">ошибка: '+s.errors[s.errors.length-1]+'</span>';
+  // -151 (владелец 01.12: «убери со страницы всю техническую информацию… она мне не интересна»): сверху — только то, из-за
+  // чего ставок нет и что можно сделать; обычная работа — пустая строка
+  let st='';const pf=s.feeds&&s.feeds['Pinnacle'],of=s.feeds&&s.feeds['Олимп'],nowS=Date.now()/1000;
+  if(pf&&!(pf.last_ok&&nowS-pf.last_ok<300)&&(pf.error||pf.last_ok))st+='<span class="bad">⚠ Нет честной цены Pinnacle — проверьте, включён ли VPN</span> ';
+  if(of&&!(of.last_ok&&nowS-of.last_ok<600)&&(of.error||of.last_ok))st+='<span class="bad">⚠ Олимп сейчас не даёт цены — новых ставок во вкладках пока не будет</span>';
   document.getElementById('st').innerHTML=st;
   const thr=parseFloat(document.getElementById('thr').value||0)/100, mx=parseFloat(document.getElementById('mx').value||99);
   // -135 (владелец 26.11: «в этих списках… только те ставки, которые способ может взять»): ставки способа открытой вкладки
@@ -3406,25 +3444,16 @@ async function tick(){
   // ставка — одной строкой: длинная уменьшается, пока не поместится
   for(const b of document.querySelectorAll('.bl,.btn .nm,.mcol .mbt,.mcol .mtm span')){let f=parseFloat(getComputedStyle(b).fontSize);while(b.scrollWidth>b.clientWidth+1&&f>11){f-=0.5;b.style.fontSize=f+'px'}}
   renderPaper(d.paper);
-  let m='<p class="st">'+[ 'матчей в работе '+s.tracked+' (обновлены за 5 мин: '+s.fresh+')','список матчей обновлён '+(s.events_updated||'—'),s.cycle_info,(s.near?'Pinnacle по матчам ближайших 3 ч ('+s.near+'): в среднем '+fmt(s.near_age)+' назад, самый старый '+fmt(s.near_max):''),(s.avg_request?'ответ odds.ru в среднем '+s.avg_request+' с':'')].filter(x=>x).join(' · ')+'</p>';
-  if(s.errors.length)m+='<p class="st">последние ошибки:<br>'+s.errors.join('<br>')+'</p>';
-  const sf=d.paper&&d.paper.sofa;if(sf)m+='<p class="st">Ссылки на статистику (FotMob / Sofascore): найдено '+sf.found+' из '+sf.need+' матчей с бумажными ставками, не нашлось '+sf.notfound+(sf.noname?', без английских названий (искать не по чему) '+sf.noname:'')+(sf.error?' · <span class="bad">Sofascore: '+sf.error+'</span>':'')+'</p>';
-  if(s.nbk&&s.nbk.length)m+='<p class="st">Проверка контор (пускает ли сайт программу): '+s.nbk.map(x=>'<b>'+x[0]+'</b> — '+x[1]).join(' · ')+'</p>';
-  const sx=s.stats;m+='<p class="st">Статистика матчей (football-data): '+(sx?(sx.rows?('матчей в базе '+sx.rows):'')+(sx.error?' <span class="bad">не все лиги скачались: '+sx.error+'</span>':''):'загружается…')+'</p>';
+  let m='';                                   // -151: технические строки и маржа контор в окне не показываются
   const au=s.autostart,ae=document.getElementById('aust'),am=document.getElementById('aumsg');
   if(au&&ae&&document.activeElement!==ae){ae.checked=!!au.want;am.innerHTML=au.why?'<span class="bad">'+au.why+'</span>':(au.on?'<span class="pos">✓ ярлык в автозагрузке Windows</span>':'<span class="mu">выключено</span>')}
   const ph=s.prohod||{},pe=document.getElementById('phst');
-  pe.innerHTML=ph.sost==='работает'?'<span class="pos">работает</span> · ссылку пришлёт бот по команде /site'+(ph.link?' · <span class="mu">'+ph.link+'</span>':'')+' · <a href="#" onclick="document.getElementById(\'phform\').style.display=\'\';return false">сменить пароль</a>'
+  pe.innerHTML=ph.sost==='работает'?'<span class="pos">работает</span> · ссылку пришлёт бот по команде /site'+' · <a href="#" onclick="document.getElementById(\'phform\').style.display=\'\';return false">сменить пароль</a>'
    :((ph.sost||'выключен')+(ph.why?' — '+ph.why:''));
   if(ph.sost==='работает'&&!PHEDIT)document.getElementById('phform').style.display='none';
   const tg=s.telegram||{};const te=document.getElementById('tgst');
   te.innerHTML=tg.ok===true?'<span class="pos">'+tg.text+'</span>':(tg.ok===false?'<span class="bad">'+tg.text+'</span>':(tg.text||'не подключён'));
   document.getElementById('tgform').style.display=(tg.ok===true||(tg.text||'').startsWith('проверяю')||(tg.text||'').startsWith('ключ подходит'))?'none':'';
-  m+=s.razvedka?'<p class="st">Разведка контор: '+s.razvedka+'</p>':'<p><button class="lbtn" onclick="post(\'/api/razvedka\')">Разведка контор (≈4 мин)</button></p>';
-  const bks=Object.keys(d.margins||{}).sort((a,b)=>(d.mine.includes(b)-d.mine.includes(a))||a.localeCompare(b));
-  if(bks.length){m+='<table><tr><th>Маржа контор (с запуска программы)</th><th>1Х2</th><th>Тоталы</th></tr>';
-   for(const b of bks){const x=d.margins[b];const c=y=>y?y[0]+'% <span class="st">('+y[1]+')</span>':'—';m+='<tr><td>'+(d.mine.includes(b)?'<b>'+b+'</b>':b)+'</td><td>'+c(x['1Х2'])+'</td><td>'+c(x['Тотал'])+'</td></tr>'}
-   m+='</table>'}
   document.getElementById('more').innerHTML=m;
  }catch(e){document.getElementById('st').innerHTML=UPDT?'<span class="st">программа перезапускается после обновления — окно вернётся само</span>':'<span class="bad">нет связи с программой: она перезапускается или закрыта (чёрное окно Stavki)</span>'}
 }
