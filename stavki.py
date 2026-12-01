@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.01-149"
+VERSION = "2026.12.01-150"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -2437,6 +2437,9 @@ class OlimpFeed:
         self.page_api = []      # -149: адреса /api/, которые запрашивает сама страница Олимпа
         self.bad_streak = 0     # -149: сколько ответов подряд пришло не данными (страница вместо json)
         self.reload_ts = 0
+        self.bad_until = 0      # -150: старый адрес не отвечает данными — спрашивать его раз в 5 мин, не каждые 5 с
+        self.net = []           # -150: все запросы данных страницы (xhr/fetch) — откуда новый сайт берёт линию
+        self.ws = []            # -150: websocket страницы и первые кадры
 
     def _on_request(self, req):
         try:
@@ -2445,6 +2448,75 @@ class OlimpFeed:
                 self.page_api.append(u[:300])
         except Exception:
             pass
+
+    def _on_response(self, resp):
+        """-150 (отчёт 01.12 19:55: сайт Олимпа сменился — /line/futbol-1 → /line/football-100, страница больше не спрашивает
+        /api/v4/…/line/, а по старому адресу отдаёт саму страницу): какие запросы данных делает новая страница — в отчёт"""
+        try:
+            req = resp.request
+            if req.resource_type not in ('xhr', 'fetch', 'eventsource') or len(self.net) >= 120:
+                return
+            u = resp.url
+            if re.search(r'sentry|webim|metrika|analytics|google|yandex|mc\.|top-fwz|counter', u):
+                return
+            rec = {'url': u[:300], 'method': req.method, 'status': resp.status,
+                   'ctype': (resp.headers or {}).get('content-type', '')[:60]}
+            try:
+                if req.method == 'POST':
+                    rec['post'] = (req.post_data or '')[:300]
+                if 'json' in rec['ctype'] or 'text' in rec['ctype']:
+                    t = resp.text()
+                    rec['len'] = len(t)
+                    rec['head'] = t[:600]
+                    rec['teams'] = bool(re.search(r'team1|teams?"|homeTeam|competitor|outcome|coef|odds|"price"', t[:200000]))
+            except Exception as e:
+                rec['err'] = str(e)[:80]
+            self.net.append(rec)
+        except Exception:
+            pass
+
+    def _on_ws(self, ws):
+        try:
+            rec = {'url': ws.url[:300], 'frames': []}
+            self.ws.append(rec)
+            del self.ws[:-6]
+
+            def fr(payload, sent=False):
+                if len(rec['frames']) < 8:
+                    p = payload if isinstance(payload, str) else '<двоичный кадр %d байт>' % len(payload or b'')
+                    rec['frames'].append(('→ ' if sent else '← ') + str(p)[:600])
+            ws.on('framereceived', lambda p: fr(p))
+            ws.on('framesent', lambda p: fr(p, True))
+        except Exception:
+            pass
+
+    def open_site(self, timeout):
+        """-150: открыть страницу линии и подождать, пока новый сайт сделает свои запросы (он тяжелее старого: 19:54
+        «Page.goto: Timeout 60000ms exceeded»); список матчей пролистать — сайт догружает линию при прокрутке"""
+        self.page_api, self.net, self.ws = [], [], []
+        try:
+            self.page.goto(self.SITE, wait_until='commit', timeout=timeout)
+        except Exception as e:
+            self.stat['open_error'] = str(e).splitlines()[0][:200]
+        self.page.wait_for_timeout(15000)
+        for _ in range(4):
+            try:
+                self.page.mouse.wheel(0, 2500)
+            except Exception:
+                pass
+            self.page.wait_for_timeout(2500)
+        self.page_url = self.page.url
+        try:
+            body = self.page.inner_text('body')[:5000]
+        except Exception:
+            body = ''
+        try:
+            title = (self.page.title() or '')[:120]
+        except Exception:
+            title = ''
+        self.stat.update(page_url=self.page_url, page_title=title, page_text=body[:300], page_api=self.page_api[:30],
+                         api_alt=self.api_bases(), net=self.net, ws=self.ws, opened=now_str())
+        return body
 
     def api_bases(self):
         """-149 (владелец 01.12: «не работает второй день» — с 30.11 ~10:30 на запрос /api/v4/0/line/… Олимп отвечает 200, но
@@ -2464,19 +2536,14 @@ class OlimpFeed:
 
     def start(self, browser, timeout=90000):
         self.page = browser.new_page(locale='ru-RU')
-        self.page_api = []
         self.page.on('request', self._on_request)
-        self.page.goto(self.SITE, wait_until='domcontentloaded', timeout=timeout)
-        self.page.wait_for_timeout(6000)
-        self.page_url = self.page.url
-        body = self.page.inner_text('body')[:5000]
-        self.stat.update(page_url=self.page_url, page_title=(self.page.title() or '')[:120], page_text=body[:300],
-                         page_api=self.page_api[:30])
+        self.page.on('response', self._on_response)
+        self.page.on('websocket', self._on_ws)
+        body = self.open_site(timeout)
         if re.search(r'не робот|капч|captcha', body, re.I):
             self.blocked = True
             raise RuntimeError('сайт Олимпа показал проверку «вы не робот» — Олимп не читаем')
         self.stat['api'] = self.API
-        self.stat['api_alt'] = self.api_bases()
         log('Олимп: сайт открыт')
 
     def get(self, path):
@@ -2500,19 +2567,19 @@ class OlimpFeed:
             self.bad_streak += 1
             self.stat['bad'] = {'ts': now_str(), 'url': (self.API + path)[:200], 'len': len(t), 'head': t[:400],
                                 'streak': self.bad_streak}
-            if self.bad_streak >= 3 and time.time() - self.reload_ts > 600:
-                self.reload_ts = time.time()
-                self.page_api = []
+            if self.bad_streak >= 10:
+                self.bad_until = time.time() + 300        # -150: дальше спрашивать раз в 5 мин, а не каждые 5 с
+            if self.bad_streak >= 3 and time.time() - self.reload_ts > 1800:
+                self.reload_ts = time.time()           # -150: раз в 30 мин (страница нового сайта открывается долго)
                 try:
-                    self.page.goto(self.SITE, wait_until='domcontentloaded', timeout=60000)
-                    self.page.wait_for_timeout(6000)
-                    self.page_url = self.page.url
-                    self.stat.update(page_url=self.page_url, page_api=self.page_api[:30], api_alt=self.api_bases(),
-                                     reloaded=now_str())
+                    self.open_site(90000)
+                    self.stat['reloaded'] = now_str()
                 except Exception as e:
                     self.stat['reload_error'] = str(e).splitlines()[0][:200]
             head = re.sub(r'\s+', ' ', t[:60]) or 'пусто'
-            raise RuntimeError(f'Олимп ответил не данными ({len(t)} байт: «{head}»)')
+            self.bad_text = (f'Олимп ответил не данными ({len(t)} байт: «{head}») — похоже, сайт Олимпа переделан; что он'
+                             f' присылает теперь — в отчёте')
+            raise RuntimeError(self.bad_text)
         self.bad_streak = 0
         return t
 
@@ -2533,6 +2600,8 @@ class OlimpFeed:
             raise RuntimeError('Олимп не читаем: сайт показал проверку «вы не робот»')
         now = time.time()
         self.last_poll = now
+        if now < self.bad_until:                      # -150: старый адрес данных не работает — не долбить сайт
+            raise RuntimeError(getattr(self, 'bad_text', 'Олимп не отвечает данными'))
         if now - self.last_full > 20 * 60:
             t = self.get('sports-with-competitions-with-events?vids%5B%5D=1%3A')
             evs = olimp_events(json.loads(t))
@@ -3157,6 +3226,7 @@ td.dch{background:#ffd4001f!important;box-shadow:inset 0 0 0 2px #ffd400!importa
 .bt{font-weight:700}.mlink{text-decoration:underline;text-decoration-color:#ffffff40;text-underline-offset:3px}
 .mt td.bcell{white-space:nowrap}.mform{margin-top:4px}.mform span{white-space:nowrap}.mform input{width:38px;padding:2px 4px;background:#0f141b;color:#e8eef5;border:1px solid #3a4656;border-radius:4px}.mform button{padding:2px 8px;cursor:pointer}.mform .voidb{margin-top:5px;font-size:12px}.mt td.rcell{width:120px;max-width:140px;font-size:13px}.mt .bkbtn{margin-left:0}
 a.bkbtn,span.bkbtn{display:inline-block;margin-left:6px;font-size:11px;font-weight:800;color:#fff;background:var(--c);border-radius:5px;padding:1px 7px;text-decoration:none;vertical-align:1px}.bt.h{color:#9be15d}.bt.a{color:#c69cff}
+/* -150 */.rprog{display:inline-block;min-width:260px;vertical-align:middle;margin-left:8px;font-size:13px}.rprog .bar{height:8px;background:#1b2533;border-radius:4px;overflow:hidden;margin-top:4px}.rprog .bar i{display:block;height:100%;background:#338ced;transition:width .3s}.rprog.ok{color:#5fd47a}.rprog.err{color:#ff7a7a}a.rbtn.busy{background:#3a4a5e;pointer-events:none}
 a.rbtn{display:inline-block;background:#2b6cb0;color:#fff;font-weight:700;border-radius:8px;padding:8px 14px;text-decoration:none}a.rbtn:hover{background:#3182ce}
 .info .hich{background:#ffd400;color:#111;border-radius:5px;padding:0 6px;font-weight:700}.info .hich b{color:#111}
 .info .loch{background:#e5484d;color:#fff;border-radius:5px;padding:0 6px;font-weight:700}.info .loch b{color:#fff}
@@ -3211,7 +3281,7 @@ td,th{padding:4px 16px 4px 8px;border-bottom:1px solid #222c38;font-size:13px;te
 <span class="st" id="st">загрузка…</span></header>
 <div id="pop"></div><main><div id="paper"></div><div id="cols"></div>
 <details><summary>Подробнее: работа программы, маржа контор, разведка, Telegram</summary>
-<p><a class="rbtn" href="/api/report" download>Скачать отчёт для разработки</a> <span class="st">— файл otchet_….zip появится в «Загрузках»; пришлите его в чат Claude</span></p>
+<p><a class="rbtn" id="rbtn" href="/api/report" download onclick="return dlReport(event)">Скачать отчёт для разработки</a> <span id="rprog" class="rprog"></span> <span class="st">— файл otchet_….zip появится в «Загрузках»; пришлите его в чат Claude</span></p>
 <p class="st">Telegram: <span id="tgst">—</span><span id="tgform"> · ключ бота из @BotFather: <input id="tgkey" style="width:340px">
 <button class="lbtn" onclick="tgc()">Подключить Telegram</button></span></p>
 <p class="st">Вход с телефона: <span id="phst">—</span><span id="phform"> · пароль (от 10 знаков): <input id="phpass" type="password" style="width:200px">
@@ -3624,6 +3694,34 @@ function gHover(ev){const r=ev.target.closest('.ghit');const card=ev.target.clos
 document.addEventListener('mousemove',ev=>{if(POPSEL==='G')gHover(ev)});
 document.addEventListener('click',ev=>{if(POPSEL==='G'&&ev.target.closest('.ghit'))gHover(ev)});
 window.addEventListener('resize',()=>{if(POPSEL==='G'){document.getElementById('pop')._h=null;renderCharts()}});
+// -150 (владелец 01.12: «нажимаю „Скачать отчёт“ — не понимаю, нажал или нет, идёт загрузка или нет; добавь проценты»):
+// кнопка — сразу «собираю», полоска и проценты сборки (программа сообщает их на /api/report_prog), потом — скачивание в %,
+// в конце — «готово, файл в Загрузках»
+let RDL=false;
+function rshow(pct,txt,cls){const e=document.getElementById('rprog');if(!e)return;e.className='rprog'+(cls?' '+cls:'');
+ e.innerHTML=String(txt).replace(/&/g,'&amp;').replace(/</g,'&lt;')+(pct==null?'':'<div class="bar"><i style="width:'+Math.max(2,Math.min(100,pct))+'%"></i></div>')}
+async function dlReport(ev){if(ev)ev.preventDefault();if(RDL)return false;RDL=true;
+ const b=document.getElementById('rbtn');if(b)b.classList.add('busy');const t0=Date.now();
+ let phase='build',pp=0,stage='';
+ const sec=()=>Math.round((Date.now()-t0)/1000);
+ const poll=setInterval(async()=>{if(phase!=='build')return;try{const r=await fetch('/api/report_prog',{cache:'no-store'});
+  const j=await r.json();if(j.ts*1000>=t0-2000){pp=j.pct||0;stage=j.stage||''}}catch(e){}
+  if(phase==='build')rshow(Math.round(pp*0.8),'⏳ Программа собирает отчёт · '+Math.round(pp*0.8)+'%'+(stage?' · '+stage:'')+' · '+sec()+' с')},700);
+ rshow(0,'⏳ Программа собирает отчёт · 0% · 0 с');
+ try{const r=await fetch('/api/report',{cache:'no-store'});
+  if(!r.ok)throw new Error((await r.text()).slice(0,200)||('ответ '+r.status));
+  phase='load';const tot=+r.headers.get('Content-Length')||0;
+  const cd=r.headers.get('Content-Disposition')||'';const m=cd.match(/filename="([^"]+)"/);const name=m?m[1]:'otchet.zip';
+  const rd=r.body.getReader();const parts=[];let got=0;
+  for(;;){const {done,value}=await rd.read();if(done)break;parts.push(value);got+=value.length;
+   const p=tot?80+Math.round(20*got/tot):90;rshow(p,'⬇ Скачиваю отчёт · '+p+'% · '+(got/1048576).toFixed(1)+(tot?' из '+(tot/1048576).toFixed(1):'')+' МБ · '+sec()+' с')}
+  const url=URL.createObjectURL(new Blob(parts,{type:'application/zip'}));
+  const a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),60000);
+  rshow(100,'✓ Готово за '+sec()+' с — файл '+name+' в «Загрузках»; пришлите его в чат','ok')}
+ catch(e){rshow(null,'✗ Отчёт не скачался: '+String(e.message||e).slice(0,160)+' — нажмите ещё раз','err')}
+ finally{phase='done';clearInterval(poll);RDL=false;if(b)b.classList.remove('busy')}
+ return false}
 function closePop(){const pe=document.getElementById('pop');const was=pe.style.display==='flex';pe.style.display='none';if(was){ackPop(POPSEL);POPSEL=null;if(LASTP)renderPaper(LASTP)}}
 document.addEventListener('click',ev=>{const t=ev.target.closest('[data-pop]');if(t){document.getElementById('pop')._k=null;popBets(t.dataset.pop);return}
  const te=ev.target.closest('[data-epop]');if(te){document.getElementById('pop')._k=null;popExpr(te.dataset.epop);return}
@@ -4159,7 +4257,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.startswith('/api/'):
                 return self.send_body(401, b'{"error": "login"}', 'application/json')
             return self.login_page()
+        if self.path.startswith('/api/report_prog'):     # -150: ход сборки отчёта (без замка базы — отвечает сразу)
+            return self.send_body(200, json.dumps(REPORT_PROG, ensure_ascii=False).encode('utf-8'),
+                                  'application/json; charset=utf-8')
         if self.path.startswith('/api/report'):
+            report_prog(1, 'ждёт очереди к базе')
             try:
                 with STATS_LOCK:
                     body = build_report(STATS_DB)
@@ -4173,6 +4275,7 @@ class Handler(BaseHTTPRequestHandler):
             name = 'otchet_' + datetime.datetime.now(MSK).strftime('%Y%m%d_%H%M') + '.zip'
             self.send_response(200)
             self.send_header('Content-Type', 'application/zip')
+            self.send_header('Content-Length', str(len(body)))      # -150: окно показывает, сколько скачано
             self.send_header('Content-Disposition', f'attachment; filename="{name}"')
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
@@ -4408,6 +4511,7 @@ class Collector:
         self.extra_pause = 0.0
         self.ok_streak = 0
         self.busy_log = []          # время каждого ответа «сервер занят» (502/503/504/429)
+        self.rejected = {}          # -150: матчи, которые odds.ru отклоняет (400) — номер → ответ, в отчёт
 
     # --- браузер
     def start_browser(self):
@@ -5829,9 +5933,17 @@ class Collector:
         now = time.time()
         for m in ms:
             datas = {}
+            rejected = False
             for mk in self.cfg['markets']:
                 u = self.match_url(m['id'], mk)
                 if by_url[u].get('status') == 404:       # матча на odds.ru уже нет (перенесён, начался) — не ошибка
+                    continue
+                if by_url[u].get('status') == 400 and '"error"' in str(by_url[u].get('text'))[:200]:
+                    # -150 (отчёт 01.12 19:55: 10 раз «все запросы пакета не удались» — odds.ru отвечает 400 «TEAM_TO_SCORE
+                    # требует известную команду» на один и тот же матч 3515272): odds.ru не отдаёт этот матч — не ошибка
+                    # пакета; матч — в обычную очередь, а не повтор через 15 с
+                    rejected = True
+                    self.rejected[m['id']] = str(by_url[u].get('text'))[:200]
                     continue
                 try:
                     datas[mk] = self.parse_api(by_url[u], u)
@@ -5839,7 +5951,7 @@ class Collector:
                     errors += 1
                     last_err = str(e).splitlines()[0][:200]
             self.apply_match(m, datas)
-            if not datas:                           # ничего не получили — вернуть матч в очередь через ~15 с
+            if not datas and not rejected:          # ничего не получили — вернуть матч в очередь через ~15 с
                 with STATE.lock:
                     mm = STATE.matches.get(m['id'])
                     if mm:
@@ -7762,18 +7874,29 @@ def corner_calib(con, days=5):
     return {'matches': len(out), 'with_result': sum(1 for o in out if o['hc'] is not None), 'summary': summ, 'rows': out}
 
 
+REPORT_PROG = {'pct': 0, 'stage': '', 'ts': 0}     # -150: ход сборки отчёта — для полоски в окне
+
+
+def report_prog(pct, stage):
+    REPORT_PROG.update(pct=pct, stage=stage, ts=time.time())
+
+
 def build_report(con):
     """«Отчёт для разработки» (владелец 21.11): всё, что программа считает для себя, — одним файлом .zip с report.json.
     Владелец присылает его в чат, разработка смотрит, держится ли перевес вживую."""
+    report_prog(2, 'таблица ставок')
+
     def rows(sql, args=()):
         cur = con.execute(sql, args)
         cols = [c[0] for c in cur.description]
         return [dict(zip(cols, r)) for r in cur.fetchall()]
     snap = STATE.snapshot()
+    ps = paper_stats(con, STATS_STAKE)
+    report_prog(25, 'все ставки и журнал цен')
     rep = {'version': VERSION, 'made': now_str(), 'made_ts': time.time(),
            'status': _no_secrets(snap.get('status')),
            'values_now': _no_secrets(snap.get('values')),
-           'paper_stats': paper_stats(con, STATS_STAKE),
+           'paper_stats': ps,
            'paper2': rows('SELECT * FROM paper2 ORDER BY id'),
            'cand': rows('SELECT * FROM cand ORDER BY first_seen'),
            'ext_scores': rows('SELECT * FROM ext_scores'),
@@ -7790,6 +7913,8 @@ def build_report(con):
            'sofa_log': getattr(getattr(COLLECTOR, 'ext', None), 'sofa_log', []),
            'ext_checks': getattr(COLLECTOR, 'ext_checks', []),
            'fm_miss': getattr(getattr(COLLECTOR, 'ext', None), 'fm_miss', [])}
+    report_prog(45, 'разведка и источники счёта')
+    rep['oddsru_rejected'] = dict(list(getattr(COLLECTOR, 'rejected', {}).items())[-30:])
     rep['sports_recon'] = getattr(COLLECTOR, 'recon_data', None)
     rep['winline_event_recon'] = getattr(COLLECTOR, 'wl_recon', None)
     rep['bk_stats_recon'] = getattr(COLLECTOR, 'bk_stats', None)
@@ -7868,6 +7993,7 @@ def build_report(con):
                             'rows': rows('SELECT * FROM leg_check ORDER BY id DESC LIMIT 400')}
     except Exception as e:
         rep['leg_check'] = {'error': str(e)[:200]}
+    report_prog(70, 'проверка угловых Pinnacle')
     try:
         rep['corner_calib'] = corner_calib(con)
     except Exception as e:
@@ -7879,9 +8005,11 @@ def build_report(con):
                 rep[key] = sm.report()
             except Exception as e:
                 rep[key] = {'error': str(e)[:200]}    # собирается в потоке программы (браузер — не из окна)
+    report_prog(85, 'упаковка в файл')
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('report.json', json.dumps(rep, ensure_ascii=False, default=str))
+    report_prog(100, 'готово')
     return buf.getvalue()
 
 
