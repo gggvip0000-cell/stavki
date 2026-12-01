@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.01-151"
+VERSION = "2026.12.01-152"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -2406,13 +2406,94 @@ def olimp_slug(s):
     return re.sub(r'[^a-z0-9]+', '-', s).strip('-')
 
 
+# -152 (отчёт 01.12 20:57, справочник /platform-api/markets): рынок → (семейство, вид, {исход: место}); места — как у
+# outcome_names: исход П1/Х/П2; тотал [Больше, Меньше]; фора [хозяева, гости] (VALUE — фора своей команды)
+OL2_MK = {1000: ('1x2', 'res', {1000: 0, 1001: 1, 1002: 2}), 1003: ('total', 'tot', {1007: 0, 1006: 1}),
+          1024: ('total', 'tot', {1071: 0, 1070: 1}), 1004: ('ah', 'ah', {1008: 0, 1009: 1}),
+          1048: ('ah', 'ah', {1121: 0, 1122: 1}), 1038: ('tt1', 'tot', {1102: 0, 1101: 1}),
+          1039: ('tt2', 'tot', {1104: 0, 1103: 1}), 1014: ('h1_1x2', 'res', {1043: 0, 1044: 1, 1045: 2}),
+          1027: ('h1_total', 'tot', {1078: 0, 1077: 1}), 1073: ('h1_total', 'tot', {1184: 0, 1183: 1}),
+          1050: ('h1_ah', 'ah', {1126: 0, 1127: 1}), 1051: ('h1_ah', 'ah', {1128: 0, 1129: 1}),
+          1040: ('h1_tt1', 'tot', {1106: 0, 1105: 1}), 1041: ('h1_tt2', 'tot', {1108: 0, 1107: 1})}
+
+
+OL2_NEW_FAMS = ('tt1', 'tt2', 'h1_1x2', 'h1_total', 'h1_ah', 'h1_tt1', 'h1_tt2')   # -152: у Олимпа — пока только журнал
+
+
+def ol2_ts(e):
+    """время начала события нового сайта Олимпа (eventDate «2026-12-04T16:30:00Z») → секунды"""
+    if '_start' in e:
+        return e['_start'] or 0
+    try:
+        return datetime.datetime.fromisoformat(str(e.get('eventDate')).replace('Z', '+00:00')).timestamp()
+    except Exception:
+        return 0
+
+
+def ol2_teams(e):
+    """(хозяева, гости) — по homeCompetitorIds, а не по порядку в списке (у «Угловых» порядок бывает обратный)"""
+    cs = e.get('competitors') or []
+    hid = (e.get('homeCompetitorIds') or [None])[0]
+    h = next((c for c in cs if c.get('id') == hid), cs[0] if cs else None)
+    a = next((c for c in cs if c is not h), None)
+    return h, a
+
+
+def ol2_order_ok(e):
+    """первый в списке команд — хозяева (тогда «{$competitor1}» в рынках — точно хозяева)"""
+    cs = e.get('competitors') or []
+    return bool(cs) and cs[0].get('id') == (e.get('homeCompetitorIds') or [None])[0]
+
+
+def olimp2_markets(ev, corners=False):
+    """-152: рынки события нового сайта Олимпа → {(семейство, линия): [кф по порядку outcome_names]}; corners — приставка c_"""
+    acc = {}
+    for mk in ((ev.get('probabilities') or {}).get('markets') or []):
+        d = OL2_MK.get(mk.get('marketId'))
+        if not d:
+            continue
+        fam, kind, places = d
+        if corners and fam.startswith('h1_'):
+            continue
+        fam = ('c_' if corners else '') + fam
+        for p in mk.get('probabilities') or []:
+            i = places.get(p.get('outcomeTypeId'))
+            try:
+                k = float(p.get('odd'))
+            except (TypeError, ValueError):
+                continue
+            if i is None or k <= 1 or p.get('suspended') or p.get('tradingStatus') not in (None, 'PROBABILITY_TRADING'):
+                continue
+            prm = {q.get('type'): q.get('value') for q in p.get('parameters') or []}
+            half = prm.pop('PARAMETER_HALF_NUMBER', None)
+            if (half != '1') if fam.replace('c_', '', 1).startswith('h1_') else (half is not None):
+                continue
+            val = prm.pop('PARAMETER_VALUE', None)
+            if prm:                        # другие параметры (минуты, номер гола…) — не наш рынок
+                continue
+            try:
+                if kind == 'res':
+                    if val is not None:
+                        continue
+                    acc.setdefault((fam, None), [None] * 3)[i] = k
+                elif kind == 'tot':
+                    acc.setdefault((fam, float(val)), [None, None])[i] = k
+                else:
+                    ln = float(val)
+                    acc.setdefault((fam, (ln if i == 0 else -ln) + 0.0), [None, None])[i] = k
+            except (TypeError, ValueError):
+                continue
+    return {key: v for key, v in acc.items() if all(v)}
+
+
 class OlimpFeed:
     """Олимп напрямую: страница линии футбола в браузере программы, запросы — изнутри неё (как делает сам сайт).
     Вся линия — раз в 20 мин; чемпионаты с матчами в ближайший час — раз в 60 с, 3 ч — 90 с, 12 ч — 6 мин (по 4 за опрос, -108).
     Интерфейс как у DirectFeed (для direct_values_for). Капча на странице — стоп навсегда (обходить не делаем)."""
     name = 'Олимп'
-    SITE = 'https://www.olimp.bet/line/futbol-1'
-    API = 'https://www.olimp.bet/api/v4/0/line/'
+    SITE = 'https://www.olimp.bet/line/football-100'
+    SAMPLES = 0             # -151: сколько полных ответов platform-api класть в отчёт (0 — не класть)
+    API = 'https://www.olimp.bet/platform-api/'      # -152: новый сайт (с 30.11); старый /api/v4/0/line/ отдаёт страницу
 
     def __init__(self):
         self.page = None
@@ -2439,6 +2520,7 @@ class OlimpFeed:
         self.reload_ts = 0
         self.bad_until = 0      # -150: старый адрес не отвечает данными — спрашивать его раз в 5 мин, не каждые 5 с
         self.net = []           # -150: все запросы данных страницы (xhr/fetch) — откуда новый сайт берёт линию
+        self.mdet, self.mdet_ts, self.mdet_try = {}, {}, {}   # -152: полная роспись матча (рынки), когда получена/спрошена
         self.samples = {}       # -151: ПОЛНЫЕ ответы platform-api нового сайта (по одному на вид запроса) — для нового чтения
         self.event_visit = None # -151: страница одного матча — какие запросы она делает (роспись всех рынков)
         self.ws = []            # -150: websocket страницы и первые кадры
@@ -2482,7 +2564,7 @@ class OlimpFeed:
                                           r'media|url-metadata|hot-probabilities', u)):
                     path = u.split('?')[0]
                     key = path + ('#t' if 'tournament-ids' in u else '') + ('#e' if 'event-ids' in u else '')
-                    if key not in self.samples and len(self.samples) < 25:
+                    if key not in self.samples and len(self.samples) < self.SAMPLES:   # -152: формат разобран — не копить
                         t = resp.text()
                         self.samples[key] = {'url': u[:1000], 'len': len(t), 'text': t[:1500000]}
             except Exception:
@@ -2513,8 +2595,8 @@ class OlimpFeed:
             self.page.goto(self.SITE, wait_until='commit', timeout=timeout)
         except Exception as e:
             self.stat['open_error'] = str(e).splitlines()[0][:200]
-        self.page.wait_for_timeout(15000)
-        for _ in range(4):
+        self.page.wait_for_timeout(15000 if self.SAMPLES else 6000)
+        for _ in range(4 if self.SAMPLES else 0):        # -152: разведка закончена — не листать
             try:
                 self.page.mouse.wheel(0, 2500)
             except Exception:
@@ -2531,7 +2613,7 @@ class OlimpFeed:
             title = ''
         self.stat.update(page_url=self.page_url, page_title=title, page_text=body[:300], page_api=self.page_api[:30],
                          api_alt=self.api_bases(), net=self.net, ws=self.ws, opened=now_str(), samples=self.samples)
-        if self.event_visit is None:
+        if self.event_visit is None and self.SAMPLES:
             self.visit_event()
         return body
 
@@ -2623,62 +2705,73 @@ class OlimpFeed:
         return t
 
     def take(self, evs, now):
+        """-152: события новой линии (platform-api) — основное событие в ev, его «Угловые» (связанное событие STATISTICS) — в kid"""
         for e in evs:
-            eid = str(e['id'])
-            if e.get('parentId'):
-                if str(e.get('name', '')).startswith('УГЛ '):
-                    self.cev[eid] = e
-                    self.kid[str(e['parentId'])] = eid
-                    self.touched[str(e['parentId'])] = now
+            eid = str(e.get('id'))
+            if not eid or e.get('kind') != 'GENERAL':
                 continue
             self.ev[eid] = e
             self.touched[eid] = now
+            for le in e.get('linkedEvents') or []:
+                if ((le.get('eventType') or {}).get('code') == 'Corners') and le.get('eventId'):
+                    self.kid[eid] = str(le['eventId'])
+                    self.cev[str(le['eventId'])] = dict(le, _start=ol2_ts(e), _tid=str((e.get('tournament') or {})
+                                                                                       .get('id') or ''))
+
+    def line_url(self, tids=None):
+        now = datetime.datetime.now(MSK).replace(second=0, microsecond=0)
+        q = ('v2/events?locale=ru&sport-ids=100&include-subsports=true&statuses=SUSPENDED%2CTRADING%2CPLANNING%2COPEN'
+             '&live=false&scheduled-from=' + urllib.parse.quote(now.isoformat(timespec='minutes'), safe='')
+             + '&has-line-outcomes=true&kinds=GENERAL&sort=scheduledAt.asc&page-size=2000')
+        if tids:
+            q += '&tournament-ids=' + urllib.parse.quote(','.join(tids), safe='')
+        return q
 
     def poll(self):
+        """-152 (сайт Олимпа переделан 30.11, отчёт 01.12 20:57): линия — /platform-api/v2/events (основные рынки: исход, тотал и
+        фора центральной линии, двойной шанс), роспись матча / «Угловые» — /platform-api/events/<id>. Вся линия — раз в 20 мин;
+        чемпионаты с матчем ≤1 ч — раз в 60 с, ≤3 ч — 90 с, ≤12 ч — 6 мин (по 4 за опрос); угловые — по 2 росписи за опрос"""
         if self.blocked:
             raise RuntimeError('Олимп не читаем: сайт показал проверку «вы не робот»')
         now = time.time()
         self.last_poll = now
-        if now < self.bad_until:                      # -150: старый адрес данных не работает — не долбить сайт
+        if now < self.bad_until:
             raise RuntimeError(getattr(self, 'bad_text', 'Олимп не отвечает данными'))
         if now - self.last_full > 20 * 60:
-            t = self.get('sports-with-competitions-with-events?vids%5B%5D=1%3A')
-            evs = olimp_events(json.loads(t))
+            t = self.get(self.line_url())
+            d = json.loads(t)
+            evs = d.get('items') or []
             self.ev, self.kid, self.cev = {}, {}, {}
             self.take(evs, now)
             self.last_full = now
-            self.stat.update(full_bytes=len(t), full_events=len(evs), full_at=now_str())
+            self.stat.update(full_bytes=len(t), full_events=len(evs), full_at=now_str(),
+                             full_more=bool(d.get('paginationKeyForward')) or len(evs) >= 2000)
             for e in evs:
-                self.comp_ts[str(e.get('competitionId') or '')] = now
+                self.comp_ts[str((e.get('tournament') or {}).get('id') or '')] = now
         else:
-            self.comp_start = {}                   # ближайшее начало матча в каждом чемпионате (и «статистическом»)
-            for e in list(self.ev.values()) + list(self.cev.values()):
-                st, cid = e.get('startDateTime') or 0, str(e.get('competitionId') or '')
+            self.comp_start = {}
+            for e in self.ev.values():
+                st, cid = ol2_ts(e), str((e.get('tournament') or {}).get('id') or '')
                 if cid and st > now:
                     self.comp_start[cid] = min(self.comp_start.get(cid, st), st)
             due = []
             for cid, st in self.comp_start.items():
                 left = st - now
-                if left <= 0:
-                    continue
-                # -108: матчи в ближайший час — раз в 60 с (цена в журнал — не старше 2 мин), 3 ч — 90 с, 12 ч — 6 мин
                 every = 60 if left < 3600 else (90 if left < 3 * 3600 else (360 if left < 12 * 3600 else None))
-                # -120 (владелец 24.11: у ставки за 22 ч до матча «кф не обновлялся 7 мин»): чемпионат, где сейчас есть
-                # ставка с перевесом, — раз в 60 с при любом времени до матча и первым в очереди
                 hot = now - self.hot.get(cid, 0) < 600
                 if hot:
                     every = 60
                 if every and now - self.comp_ts.get(cid, 0) > every:
                     due.append((0 if hot else 1, left, cid))
-            for _, _, cid in sorted(due)[:4]:         # -108: по 4 за опрос (было 2 — чемпионат ждал очереди по 4–5 мин)
-                self.comp_ts[cid] = now
-                self.take(olimp_events(json.loads(self.get(f'competitions-with-events?vids%5B%5D={cid}%3A'))), now)
+            pick = [cid for _, _, cid in sorted(due)[:4]]
+            if pick:
+                for cid in pick:
+                    self.comp_ts[cid] = now
+                self.take(json.loads(self.get(self.line_url(pick))).get('items') or [], now)
                 self.stat['comp_fetches'] += 1
-            # -110 (владелец 22.11 «да»): инд. тоталы угловых есть только в росписи «УГЛ»-события (~6–20 КБ) — по 2 за опрос:
-            # матч в ближайший час — раз в 60 с, 3 ч — 90 с, 12 ч — 10 мин
             cdue = []
-            for uid, e in self.cev.items():
-                left = (e.get('startDateTime') or 0) - now
+            for uid, le in self.cev.items():
+                left = (le.get('_start') or 0) - now
                 if left <= 60:
                     continue
                 every = 60 if left < 3600 else (90 if left < 3 * 3600 else (600 if left < 12 * 3600 else None))
@@ -2689,15 +2782,50 @@ class OlimpFeed:
                     cdue.append((0 if hot else 1, left, uid))
             for _, _, uid in sorted(cdue)[:2]:
                 self.cdet_try[uid] = now
-                for e in olimp_events(json.loads(self.get(f'events?vids%5B%5D={uid}%3A&main=false'))):
-                    if str(e.get('id')) == uid:
-                        self.cdet[uid], self.cdet_ts[uid] = e, time.time()
-                        if e.get('parentId'):
-                            self.touched[str(e['parentId'])] = now
+                try:                       # роспись одних угловых не пришла — не повод бросать весь опрос
+                    e = json.loads(self.get(f'events/{uid}?locale=ru&with-linked-events=true'))
+                except Exception as ex:
+                    self.stat['corner_error'] = str(ex).splitlines()[0][:160]
+                    continue
+                if isinstance(e, dict) and str(e.get('id')) == uid:
+                    self.cdet[uid], self.cdet_ts[uid] = e, time.time()
+                    if e.get('baseEventId'):
+                        self.touched[str(e['baseEventId'])] = now
+                    if e.get('probabilities') and len(self.stat.setdefault('corner_samples', [])) < 2:
+                        self.stat['corner_samples'].append(json.dumps(e, ensure_ascii=False)[:60000])
                 self.stat['corner_details'] += 1
-        for d in (self.ev, self.cev, self.cdet):
-            for eid in [k for k, e in d.items() if (e.get('startDateTime') or 0) < now - 3 * 3600]:
+            # -152: в общей линии нового сайта — только центральные тотал и фора; полная роспись матча (все линии, инд. тоталы,
+            # 1-й тайм; ~0.5 МБ) — для матчей в ближайшие 3 ч: ≤1 ч — раз в 90 с, ≤3 ч — раз в 3 мин, по одной за опрос
+            mdue = []
+            for eid, e in self.ev.items():
+                left = ol2_ts(e) - now
+                if left <= 60 or left > 3 * 3600:
+                    continue
+                every = 90 if left < 3600 else 180
+                if now - self.hot.get('m' + eid, 0) < 600:
+                    every = 60
+                if now - self.mdet_try.get(eid, 0) > every:
+                    mdue.append((left, eid))
+            for _, eid in sorted(mdue)[:1]:
+                self.mdet_try[eid] = now
+                try:
+                    e = json.loads(self.get(f'events/{eid}?locale=ru&with-linked-events=true'))
+                except Exception as ex:
+                    self.stat['detail_error'] = str(ex).splitlines()[0][:160]
+                    continue
+                if isinstance(e, dict) and str(e.get('id')) == eid:
+                    self.mdet[eid], self.mdet_ts[eid] = olimp2_markets(e), time.time()
+                    self.touched[eid] = now
+                    self.stat['match_details'] = self.stat.get('match_details', 0) + 1
+            for eid in [k for k in self.mdet if k not in self.ev]:
+                self.mdet.pop(eid, None)
+                self.mdet_ts.pop(eid, None)
+                self.mdet_try.pop(eid, None)
+        for d in (self.ev, self.cdet):
+            for eid in [k for k, e in d.items() if ol2_ts(e) < now - 3 * 3600]:
                 d.pop(eid, None)
+        for uid in [k for k, le in self.cev.items() if (le.get('_start') or 0) < now - 3 * 3600]:
+            self.cev.pop(uid, None)
         for uid in [k for k in self.cdet_try if k not in self.cev and k not in self.cdet]:
             self.cdet_try.pop(uid, None)
             self.cdet_ts.pop(uid, None)
@@ -2711,51 +2839,58 @@ class OlimpFeed:
         if not e:
             return
         if not corners:
-            self.hot[str(e.get('competitionId') or '')] = now
+            self.hot[str((e.get('tournament') or {}).get('id') or '')] = now
+            self.hot['m' + str(eid)] = now
             return
         uid = self.kid.get(str(eid))
-        ce = self.cev.get(uid) if uid else None
-        if ce:
-            self.hot[str(ce.get('competitionId') or '')] = now
+        if uid:
             self.hot['u' + uid] = now
 
     def football(self):
         now = time.time()
         out = []
         for eid, e in self.ev.items():
-            st = e.get('startDateTime') or 0
+            st = ol2_ts(e)
             if st > now + 60:
-                en = ((e.get('names') or {}).get('2') or '').split(' - ')
-                out.append({'id': eid, 'team1': e.get('team1Name'), 'team2': e.get('team2Name'), 'startTime': st,
-                            'en': en if len(en) == 2 else None, '_ol': e})
+                h, a = ol2_teams(e)
+                if not h or not a:
+                    continue
+                out.append({'id': eid, 'team1': h.get('name'), 'team2': a.get('name'), 'startTime': st, 'en': None, '_ol': e})
         return out
 
     def odds_of(self, eid):
-        out = olimp_markets(self.ev.get(eid) or {})
+        out = olimp2_markets(self.ev.get(eid) or {})
+        if eid in self.mdet and time.time() - self.mdet_ts.get(eid, 0) <= OLIMP_MAX_AGE:
+            out.update(self.mdet[eid])     # -152: полная роспись матча (свежая) — все линии
         uid = self.kid.get(eid)
-        c = self.cev.get(uid)
-        if c:
-            out.update(olimp_markets(c))
         d = self.cdet.get(uid)            # -110: роспись угловых — только свежая (не старше OLIMP_MAX_AGE), иначе цены не берём
         if d and time.time() - self.cdet_ts.get(uid, 0) <= OLIMP_MAX_AGE:
-            out.update(olimp_markets(d))
+            out.update(olimp2_markets(d, corners=True))
+        return out
+
+    def journal_keys(self, eid):
+        """-152: рынки, которые идут только в журнал CLV (не в окно и не на бумагу): у «Угловых», где порядок команд в событии
+        не совпадает с «хозяева первыми», — рынки команд (чьи они — не проверено)"""
+        # рынки, которых у Олимпа раньше в программе не было (инд. тоталы и 1-й тайм из полной росписи матча): способы окна
+        # проверены без них — сначала журнал CLV, на бумагу и в окно — после проверки по журналу
+        out = set(OL2_NEW_FAMS)
+        uid = self.kid.get(eid)
+        d = self.cdet.get(uid)
+        if d and not ol2_order_ok(d):
+            out |= {'c_tt1', 'c_tt2', 'c_ah', 'c_1x2'}
         return out
 
     def match_odds(self, ev):
-        m = olimp_markets(ev['_ol']).get(('1x2', None)) or [None] * 3
+        m = olimp2_markets(ev['_ol']).get(('1x2', None)) or [None] * 3
         return list(m) + [None, None, None]
 
     def event_url(self, ev):
-        """-115: страница матча на olimp.bet — /line/futbol-1/<чемпионат-слаг>-<id>/<команда-команда>-<дд-мм-гггг>-<id>
-        (образец разведки 22.11: liga-chempionov-uefa-obschiy-etap-8337793/galatasaray-aston-villa-24-11-2026-86242415)"""
+        """-152: страница матча нового сайта — /line/football-100/<id чемпионата>/<id матча> (отчёт 01.12 20:57)"""
         o = ev.get('_ol') or {}
         try:
-            d = datetime.datetime.fromtimestamp(int(o['startDateTime']), MSK)
-            return (f"https://www.olimp.bet/line/futbol-1/{olimp_slug(o.get('competitionName'))}-{o['competitionId']}/"
-                    f"{olimp_slug((o.get('team1Name') or '') + ' ' + (o.get('team2Name') or ''))}-{d:%d-%m-%Y}-{o['id']}")
+            return f"https://www.olimp.bet/line/football-100/{o['tournament']['id']}/{o['id']}"
         except Exception:
             return None
-
     def match_to_oddsru(self, ev, matches):
         eid = ev['id']
         if eid in self.match_map and (self.match_map[eid] or time.time() - self.match_tried.get(eid, 0) < 600):
@@ -2839,7 +2974,7 @@ class State:
                      and now - f['last_ok'] < 90}
             vals = [v for v in self.values.values() if v['bookmaker'] not in alive]
             vals += [v for v in self.direct_values.values() if journal or (v['bookmaker'] not in JOURNAL_ONLY
-                     and split_fam(event_of(v))[0] not in JOURNAL_FAMS)]
+                     and split_fam(event_of(v))[0] not in JOURNAL_FAMS and not v.get('jo'))]
             vals.sort(key=lambda v: -v['ev'])
             rows = []
             for v in vals:
@@ -4925,7 +5060,7 @@ class Collector:
         cur = self.con.cursor()
         added = 0
         try:
-            for code, v in pick_for_strategies([v for v in rows if v['bookmaker'] not in JOURNAL_ONLY]):
+            for code, v in pick_for_strategies([v for v in rows if v['bookmaker'] not in JOURNAL_ONLY and not v.get('jo')]):
                 if code in ONE_PER_MATCH and cur.execute('SELECT 1 FROM paper2 WHERE strategy=? AND match_id=? AND src=?',
                                                          (code, v['match_id'], v['src'])).fetchone():
                     continue
@@ -5159,7 +5294,7 @@ class Collector:
             if not lo or now - lo > 60:
                 return by
         for v in STATE.snapshot(journal=True)['values']:
-            if v['bookmaker'] != bk or v.get('source') != 'сайт':
+            if v['bookmaker'] != bk or v.get('source') != 'сайт' or v.get('jo'):
                 continue
             if bk == 'Олимп' and (not v.get('odds_ts') or now - v['odds_ts'] > OLIMP_EXPR_AGE):
                 continue
@@ -5883,6 +6018,7 @@ class Collector:
             fair = fair_for(mid, odds_data.get(mid, {}))
             if not fair:
                 continue
+            jk = f.journal_keys(ev['id']) if hasattr(f, 'journal_keys') else set()
             for key, bo in f.odds_of(ev['id']).items():
                 if key not in fair:
                     continue
@@ -5909,6 +6045,8 @@ class Collector:
                               'bk_title': f"{ev.get('team1', '')} — {ev.get('team2', '')}" if ev.get('team1') else None,
                               'mo': (f.match_odds(ev) if hasattr(f, 'match_odds') else
                                      [(f.factors.get(ev['id'], {}).get(c) or {}).get('v') for c in F_MATCH_ODDS])}
+                    if key[0] in jk:
+                        new[k]['jo'] = True        # -152: только журнал CLV (чьи это команды — не проверено)
                     if ev_ >= 0.03 and hasattr(f, 'hurry'):
                         f.hurry(ev['id'], corners=key[0].startswith('c'))
                     if now - pts > 60 and ev_ >= 0.03:

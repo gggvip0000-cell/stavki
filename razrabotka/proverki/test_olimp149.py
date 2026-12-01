@@ -30,7 +30,7 @@ class Page:
         self.asked = url
         return self.answers.pop(0)
 
-f = S.OlimpFeed()
+f = S.OlimpFeed(); f.API = 'https://www.olimp.bet/api/v4/0/line/'; f.SAMPLES = 25   # -152: проверка запасных адресов на старой базе
 pg = Page(f)
 class B:
     def new_page(self, **kw): return pg
@@ -78,7 +78,7 @@ except RuntimeError: pass
 assert len(pg.answers) < 5                    # через 5 мин снова спросил
 # сайт переехал: запасной адрес — тот же путь на новом адресе страницы
 f2 = S.OlimpFeed(); f2.page_api = []; f2.page_url = 'https://olimp-new.bet/line/futbol-1'
-assert f2.api_bases() == ['https://olimp-new.bet/api/v4/0/line/'], f2.api_bases()
-f3 = S.OlimpFeed(); f3.page_api = []; f3.page_url = 'https://www.olimp.bet/line/futbol-1'
+assert f2.api_bases() == ['https://olimp-new.bet/platform-api/'], f2.api_bases()
+f3 = S.OlimpFeed(); f3.page_api = []; f3.page_url = 'https://www.olimp.bet/line/football-100'
 assert f3.api_bases() == []
 print('ВСЁ ОК')
