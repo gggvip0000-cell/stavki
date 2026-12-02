@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.01-152"
+VERSION = "2026.12.02-153"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -513,6 +513,12 @@ def half_line(v):
         ln = line_of(v.get('outcome') or '') if not event_of(v).endswith('1x2') else None
     return ln is None or abs((ln * 2) % 2 - 1) < 1e-9
 BK_PAGE_RECON = False              # -129: разведка страницы матча PARI выключена (см. отчёт 26.11 00:58)
+# -153 (владелец 02.12: «всё время открываются вкладки Google Chrome… ноутбук не вывозит»): облегчение браузера программы
+PARK = True                        # страница сайта после входа «паркуется» на его robots.txt (скрипты сайта не работают)
+DROP_FEEDS = {'Фонбет'}            # Фонбет = линия PARI (518 из 521 пар кф совпали, владелец 24.11) — своей страницы нет
+OLIMP_RECON = False                # разведка старого сайта Олимпа (v4) — сайт переделан 30.11, разведка не нужна
+WL_EVENT_RECON = False             # разведка страниц матчей Винлайна (-68) — раз в 6 ч две страницы; шаги 2–3 не начаты
+BROWSER_ARGS = ['--blink-settings=imagesEnabled=false', '--mute-audio', '--disable-extensions']   # без картинок
 MAIN_CODE = 'У'                    # основной: сводка Telegram (-146: был П — его владелец больше не видит)
 TG_CODES = ('У',)                  # -146: новые ставки видимых одиночных способов — в Telegram (-148: Ф скрыт)
 CAND_MIN_EV = 0.03          # журнал CLV: все ставки моих контор с перевесом от 3% и кф до 4
@@ -1281,6 +1287,67 @@ PAGE_FETCH_JS = """async (u) => { try { const r = await fetch(u, {credentials: '
     return {s: r.status, t: await r.text()} } catch (e) { return {s: 0, t: String(e)} } }"""
 
 
+def park_page(page, name):
+    """-153 (владелец 02.12: «всё время открываются вкладки Google Chrome… требуют пиздец как много ресурсов… ноутбук не
+    вывозит»): страница сайта нужна программе только ради его адреса и кук — данные она берёт своими запросами. Сам сайт
+    (odds.ru, pari.ru, olimp.bet, fotmob.com) в скрытой вкладке всё время работает: скрипты, лайв, перерисовка. После входа
+    вкладка переходит на robots.txt того же сайта — маленький текстовый файл без скриптов; адрес и куки те же, запросы
+    программы идут как раньше. Не вышло (нет файла, проверка сайта, другой адрес) — страница возвращается на сайт.
+    Если после этого запросы перестанут проходить — `unpark` вернёт сайт и больше эту страницу не паркует."""
+    if not PARK or page is None:
+        return False
+    back = page.url or ''
+    m = re.match(r'(https?://[^/?#]+)', back)
+    if not m:
+        return False
+    origin, why = m.group(1), ''
+    try:
+        r = page.goto(origin + '/robots.txt', wait_until='domcontentloaded', timeout=20000)
+        ct = (r.headers.get('content-type') or '') if r is not None else ''
+        ok = r is not None and r.status == 200 and 'text/plain' in ct and (page.url or '').startswith(origin)
+        if not ok:
+            why = f"ответ {r.status if r is not None else '—'} {ct[:30]} {(page.url or '')[:60]}"
+    except Exception as e:
+        ok, why = False, str(e).splitlines()[0][:120]
+    if not ok:
+        try:
+            page.goto(back, wait_until='domcontentloaded', timeout=60000)
+        except Exception:
+            pass
+    with STATE.lock:
+        STATE.status.setdefault('park', {})[name] = {'ok': ok, 'ts': now_str(), 'why': why, 'site': back[:100]}
+    log(f'{name}: вкладка ' + ('облегчена (robots.txt сайта)' if ok else f'оставлена на сайте ({why})'))
+    return ok
+
+
+def unpark(obj, name, why=''):
+    """-153: запросы с припаркованной страницы не проходят — вернуть сайт и больше не парковать (до перезапуска)"""
+    obj.parked, obj.no_park = False, True
+    try:
+        obj.page.goto(obj.park_back, wait_until='domcontentloaded', timeout=60000)
+        obj.page.wait_for_timeout(4000)
+    except Exception:
+        pass
+    with STATE.lock:
+        STATE.status.setdefault('park', {})[name] = {'ok': False, 'ts': now_str(), 'why': 'вернул сайт: ' + why[:100],
+                                                     'site': (obj.park_back or '')[:100]}
+    log(f'{name}: с облегчённой вкладки данные не идут — вернул сайт')
+
+
+def park_feed(obj, name):
+    """-153: припарковать страницу источника (если не запрещено после неудачи)"""
+    if getattr(obj, 'no_park', False) or getattr(obj, 'page', None) is None:
+        obj.parked = False
+        return False
+    try:
+        obj.park_back = obj.page.url
+        obj.parked = park_page(obj.page, name)
+    except Exception as e:                      # облегчение — не повод останавливать источник
+        obj.parked = False
+        log(f'{name}: вкладку не облегчил ({str(e).splitlines()[0][:100]})')
+    return obj.parked
+
+
 class ExtStats:
     """Sofascore, затем FotMob (разведка 21.11: оба открываются у владельца, запросы — изнутри страницы сайта):
     счёт основного времени (без доп. времени), первого тайма и угловые сыгранного матча."""
@@ -1305,6 +1372,9 @@ class ExtStats:
             p.goto(url, wait_until='domcontentloaded', timeout=60000)
             p.wait_for_timeout(4000)
             self.pages[key] = p
+            if key not in getattr(self, 'no_park', set()):          # -153: облегчить вкладку
+                if park_page(p, key):
+                    self.parked = getattr(self, 'parked', set()) | {key}
             return p
         except Exception as e:
             self.last_error = f'{key}: {str(e).splitlines()[0][:100]}'
@@ -1321,6 +1391,19 @@ class ExtStats:
         except Exception as e:
             self.last_error = f'{key}: {str(e).splitlines()[0][:100]}'
             self.pages.pop(key, None)          # страница сломалась — откроется заново
+            return None
+        if key in getattr(self, 'parked', set()) and r.get('s') in (0, 401, 403):
+            # -153: с облегчённой вкладки запрос не прошёл — сайт откроется заново как раньше и больше не паркуется
+            self.parked.discard(key)
+            self.no_park = getattr(self, 'no_park', set()) | {key}
+            try:
+                self.pages.pop(key).close()
+            except Exception:
+                pass
+            self.page_try[key] = 0
+            with STATE.lock:
+                STATE.status.setdefault('park', {})[key] = {'ok': False, 'ts': now_str(),
+                                                            'why': f"вернул сайт: ответ {r.get('s')}"}
             return None
         if r.get('s') == 403 and 'challenge' in str(r.get('t')):
             # 22.11 у владельца: Sofascore отвечает программе «403 challenge» (проверка «вы не робот») — 30 мин не дёргать
@@ -2695,6 +2778,7 @@ class OlimpFeed:
                 try:
                     self.open_site(90000)
                     self.stat['reloaded'] = now_str()
+                    park_feed(self, self.name)          # -153: снова облегчить (после неудачи с ней — не паркуется)
                 except Exception as e:
                     self.stat['reload_error'] = str(e).splitlines()[0][:200]
             head = re.sub(r'\s+', ' ', t[:60]) or 'пусто'
@@ -4649,7 +4733,7 @@ class Collector:
         self.pw = None
         self.last_events = 0
         self.ever_ok = False
-        self.feeds = [DirectFeed(b) for b in DIRECT_BOOKS if b['name'] in MY_BOOKMAKERS]
+        self.feeds = [DirectFeed(b) for b in DIRECT_BOOKS if b['name'] in MY_BOOKMAKERS and b['name'] not in DROP_FEEDS]
         if 'Винлайн' in MY_BOOKMAKERS:
             self.feeds.append(WinlineFeed())
         if self.cfg.get('olimp', True):            # -97: Олимп — только в журнал CLV (JOURNAL_ONLY)
@@ -4684,7 +4768,7 @@ class Collector:
             self.pw = sync_playwright().start()
         for channel in ('chrome', 'msedge', None):
             try:
-                kw = {'headless': self.cfg['headless']}
+                kw = {'headless': self.cfg['headless'], 'args': list(BROWSER_ARGS)}     # -153: без картинок
                 if channel:
                     kw['channel'] = channel
                 self.browser = self.pw.chromium.launch(**kw)
@@ -4697,6 +4781,7 @@ class Collector:
         self.page.goto('https://odds.ru/football/', wait_until='domcontentloaded', timeout=90000)
         self.page.wait_for_timeout(5000)
         log('браузер открыт, odds.ru загружен')
+        park_feed(self, 'odds.ru')                  # -153: облегчить вкладку odds.ru
         for f in self.feeds:
             self.feed_start(f)
         self.start_pin()
@@ -4712,6 +4797,8 @@ class Collector:
             # повторная попытка ждёт сайт 30 с, а не 90: пока открывается страница, остальная программа стоит
             f.start(self.browser, timeout=30000 if getattr(f, 'start_fails', 0) else 90000)
             f.need_start = False
+            if not isinstance(f, WinlineFeed):      # -153: Винлайн читает поток самого сайта — его вкладку не трогаем
+                park_feed(f, f.name)
             if getattr(f, 'start_fails', 0):
                 log(f'{f.name}: сайт открылся с {f.start_fails + 1}-й попытки')
             f.start_fails = 0
@@ -4743,6 +4830,18 @@ class Collector:
                 self.pin.page = None
             self.pin.fails = 0
             self.pin.start(self.browser)
+            if self.pin.mode == 'thread':           # -153: цены идут напрямую, без браузера — вкладка Pinnacle не нужна
+                try:                                # (перестанут — poll_pin откроет её заново через 5 мин)
+                    self.pin.page.close()
+                except Exception:
+                    pass
+                self.pin.page = None
+                with STATE.lock:
+                    STATE.status.setdefault('park', {})['Pinnacle'] = {'ok': True, 'ts': now_str(),
+                                                                       'why': 'цены напрямую — вкладка закрыта'}
+                log('Pinnacle: цены напрямую — вкладка сайта закрыта')
+            else:
+                park_feed(self.pin, 'Pinnacle')
             with STATE.lock:
                 STATE.status['feeds']['Pinnacle'] = {'last_ok': None, 'events': 0, 'matched': 0, 'error': ''}
         except Exception as e:
@@ -4782,6 +4881,8 @@ class Collector:
                 STATE.status['feeds'].setdefault('Pinnacle', {}).update(error=self.pin.last_error)
             if self.pin.fails in (1, 5) or self.pin.fails % 20 == 0:
                 add_error('Pinnacle: ' + self.pin.last_error, 'Pinnacle')
+            if getattr(self.pin, 'parked', False) and self.pin.fails >= 3:      # -153
+                unpark(self.pin, 'Pinnacle', self.pin.last_error)
             if self.pin.fails % 10 == 0:
                 self.start_pin()
             return
@@ -4826,6 +4927,60 @@ class Collector:
                                      (t1, mid, market, json.dumps(rr, ensure_ascii=False)))
         if changed:
             self.con.commit()
+
+    def load_step(self):
+        """-153: сколько ест каждая вкладка программы (раз в 10 мин) → status.load (в отчёт): память скриптов страницы (МБ),
+        число элементов страницы и доля одного ядра процессора за прошедшие 10 мин; всё вместе — по процессам браузера."""
+        now = time.time()
+        if now - getattr(self, 'load_ts', 0) < 600 or self.browser is None:
+            return
+        self.load_ts = now
+        if not hasattr(self, 'load_prev'):
+            self.load_prev, self.cdp = {}, {}
+        pages = [('odds.ru', self.page), ('Pinnacle', self.pin.page)] + [(f.name, f.page) for f in self.feeds] + \
+            [('стат. ' + k, p) for k, p in list(self.ext.pages.items())]
+        out = {}
+        for name, pg in pages:
+            if pg is None:
+                out[name] = {'closed': True}
+                continue
+            try:
+                cs = self.cdp.get(id(pg))
+                if cs is None:
+                    cs = self.cdp[id(pg)] = pg.context.new_cdp_session(pg)
+                    cs.send('Performance.enable')
+                mt = {x['name']: x['value'] for x in cs.send('Performance.getMetrics')['metrics']}
+                td = mt.get('TaskDuration', 0)
+                prev = self.load_prev.get(name)
+                cpu = round(100 * (td - prev[1]) / (now - prev[0]), 1) if prev and prev[2] == id(pg) else None
+                self.load_prev[name] = (now, td, id(pg))
+                out[name] = {'url': (pg.url or '')[:60], 'heap_mb': round(mt.get('JSHeapUsedSize', 0) / 2 ** 20, 1),
+                             'nodes': int(mt.get('Nodes', 0)), 'cpu_pct': cpu,
+                             'parked': bool(getattr({'odds.ru': self, 'Pinnacle': self.pin}.get(name) or
+                                                    next((f for f in self.feeds if f.name == name), None), 'parked', False))}
+            except Exception as e:
+                self.cdp.pop(id(pg), None)
+                out[name] = {'error': str(e).splitlines()[0][:100]}
+        tot = {}
+        try:
+            if getattr(self, 'bcdp', None) is None:
+                self.bcdp = self.browser.new_browser_cdp_session()
+            info = self.bcdp.send('SystemInfo.getProcessInfo')
+            by = {}
+            for pr in info.get('processInfo') or []:
+                by.setdefault(pr.get('type'), [0, 0.0])
+                by[pr.get('type')][0] += 1
+                by[pr.get('type')][1] += pr.get('cpuTime', 0)
+            prev = getattr(self, 'proc_prev', None)
+            tot = {'processes': {k: v[0] for k, v in by.items()}, 'cpu_time_s': round(sum(v[1] for v in by.values()), 1)}
+            if prev:
+                tot['cpu_pct_10min'] = round(100 * (tot['cpu_time_s'] - prev[1]) / (now - prev[0]), 1)
+            self.proc_prev = (now, tot['cpu_time_s'])
+        except Exception as e:
+            self.bcdp = None
+            tot = {'error': str(e).splitlines()[0][:100]}
+        with STATE.lock:
+            STATE.status['load'] = {'ts': now_str(), 'pages': out, 'browser': tot}
 
     def restart_browser(self):
         try:
@@ -5460,6 +5615,8 @@ class Collector:
                 with STATE.lock:
                     STATE.status['feeds'].setdefault(f.name, {}).update(error=f.last_error, fails=f.fails,
                                                                         page_url=f.page_url, host=f.host)
+                if getattr(f, 'parked', False) and f.fails >= 3:    # -153: с облегчённой вкладки не идёт — вернуть сайт
+                    unpark(f, f.name, f.last_error)
                 if f.fails in (3, 10) or f.fails % 20 == 0:     # единичный обрыв связи — не ошибка, следующий опрос через 5 с
                     add_error(f'{f.name} (прямая линия): {str(e).splitlines()[0][:150]}', f.name)
                 if f.fails % 10 == 0:
@@ -6366,7 +6523,8 @@ class Collector:
                         if getattr(self, 'bb', None) is None:
                             self.bb = BasketMeasure(self.con)
                             self.hk = HockeyMeasure(self.con)
-                        fb = next((x for x in self.feeds if x.name == 'Фонбет'), None)
+                        fb = next((x for x in self.feeds if x.name == 'Фонбет'), None) or \
+                            next((x for x in self.feeds if x.name == 'PARI'), None)     # -153: Фонбета нет — та же линия PARI
                         pn = self.pin if getattr(self.pin, 'headers', None) else None
                         for sm in (self.bb, self.hk):
                             try:
@@ -6416,7 +6574,7 @@ class Collector:
                     # -89: разведка запросов Олимпа — через 4 мин после запуска, раз в 6 ч
                     if not hasattr(self, 'olr_ts'):           # -90: первый раз — через 4 мин после запуска (в -89 условие
                         self.olr_ts = time.time() - 6 * 3600 + 240   # пересчитывалось каждый круг и не срабатывало никогда)
-                    if time.time() - self.olr_ts > 6 * 3600 and self.browser is not None:
+                    if OLIMP_RECON and time.time() - self.olr_ts > 6 * 3600 and self.browser is not None:
                         self.olr_ts = time.time()
                         try:
                             self.olimp = olimp_recon(self.browser)
@@ -6450,7 +6608,7 @@ class Collector:
                             self.bk_stats = {'error': str(e).splitlines()[0][:200]}
                             self.bksr_ts = time.time()
                     wl = next((x for x in self.feeds if x.name == 'Винлайн'), None)
-                    if wl is not None and wl.page is not None and wl.line.pm_events:
+                    if WL_EVENT_RECON and wl is not None and wl.page is not None and wl.line.pm_events:
                         if getattr(self, 'wlr_ts', None) is None:
                             self.wlr_ts = time.time() - 6 * 3600 + 600     # первая разведка — через 10 мин, потом раз в 6 ч
                         if time.time() - self.wlr_ts > 6 * 3600:
@@ -6459,6 +6617,10 @@ class Collector:
                                 self.wl_recon = winline_event_recon(self.browser, wl)
                             except Exception as e:
                                 self.wl_recon = {'error': str(e).splitlines()[0][:200]}
+                    try:
+                        self.load_step()
+                    except Exception as e:
+                        log('нагрузка вкладок: ' + str(e).splitlines()[0][:120])
                     if getattr(self, 'recon_ts', None) is None:
                         self.recon_ts = time.time() - 1500          # первая разведка видов спорта — через 5 мин после запуска
                     if time.time() - self.recon_ts > 1800:
@@ -6501,6 +6663,8 @@ class Collector:
                     le = STATE.status.setdefault('loop_errs', [])
                     le.append({'ts': now_str(), 'err': str(e)[:200], 'where': traceback.format_exc()[-1500:]})
                     del le[:-10]
+                if getattr(self, 'parked', False) and fails >= 2:     # -153: odds.ru с облегчённой вкладки не отвечает
+                    unpark(self, 'odds.ru', str(e).splitlines()[0][:100])
                 if fails >= 3:                      # подряд — значит, беда не в одном матче
                     time.sleep(min(60, 5 * (fails - 2)))
                 if fails >= 3 and not self.ever_ok and self.cfg['headless']:

@@ -4,6 +4,7 @@ sys.path.insert(0, '/home/user/stavki')
 import stavki as S
 T = [1796100000.0]
 S.time.time = lambda: T[0]
+S.PARK = False      # -153: парковка вкладки проверяется в test_park153 (здесь поддельная страница)
 
 class Req:
     def __init__(self, u): self.url = u
