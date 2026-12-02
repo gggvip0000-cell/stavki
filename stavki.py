@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.02-153"
+VERSION = "2026.12.02-155"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -518,6 +518,8 @@ PARK = True                        # страница сайта после вх
 DROP_FEEDS = {'Фонбет'}            # Фонбет = линия PARI (518 из 521 пар кф совпали, владелец 24.11) — своей страницы нет
 OLIMP_RECON = False                # разведка старого сайта Олимпа (v4) — сайт переделан 30.11, разведка не нужна
 WL_EVENT_RECON = False             # разведка страниц матчей Винлайна (-68) — раз в 6 ч две страницы; шаги 2–3 не начаты
+WL_LIGHT = True                    # -155: Винлайн — свой поток websocket с облегчённой вкладки вместо всего сайта
+HIDE_PAGES = True                  # -155: FotMob (облегчить нельзя — 401) — страница не рисуется (display:none)
 BROWSER_ARGS = ['--blink-settings=imagesEnabled=false', '--mute-audio', '--disable-extensions']   # без картинок
 MAIN_CODE = 'У'                    # основной: сводка Telegram (-146: был П — его владелец больше не видит)
 TG_CODES = ('У',)                  # -146: новые ставки видимых одиночных способов — в Telegram (-148: Ф скрыт)
@@ -1320,6 +1322,21 @@ def park_page(page, name):
     return ok
 
 
+def hide_page(page, name):
+    """-155: страница остаётся сайтом (его скрипты нужны программе), но не рисуется: display:none на всём документе —
+    браузер не считает раскладку и не рисует элементы (у FotMob — 18 тыс.). Скрипты и запросы сайта работают как были."""
+    if not HIDE_PAGES or page is None:
+        return False
+    try:
+        page.add_style_tag(content='html{display:none!important}*{animation:none!important;transition:none!important}')
+        with STATE.lock:
+            STATE.status.setdefault('park', {})[name + ' (не рисуется)'] = {'ok': True, 'ts': now_str()}
+        return True
+    except Exception as e:
+        log(f'{name}: не спрятал страницу ({str(e).splitlines()[0][:80]})')
+        return False
+
+
 def unpark(obj, name, why=''):
     """-153: запросы с припаркованной страницы не проходят — вернуть сайт и больше не парковать (до перезапуска)"""
     obj.parked, obj.no_park = False, True
@@ -1375,6 +1392,8 @@ class ExtStats:
             if key not in getattr(self, 'no_park', set()):          # -153: облегчить вкладку
                 if park_page(p, key):
                     self.parked = getattr(self, 'parked', set()) | {key}
+            if key not in getattr(self, 'parked', set()):
+                hide_page(p, key)                   # -155: сайт остался (FotMob: 401 с robots.txt) — хотя бы не рисовать
             return p
         except Exception as e:
             self.last_error = f'{key}: {str(e).splitlines()[0][:100]}'
@@ -1390,7 +1409,10 @@ class ExtStats:
             r = self.pages[key].evaluate(PAGE_FETCH_JS, url)
         except Exception as e:
             self.last_error = f'{key}: {str(e).splitlines()[0][:100]}'
-            self.pages.pop(key, None)          # страница сломалась — откроется заново
+            try:                               # -154: сломанную страницу закрыть (раньше оставалась открытой навсегда —
+                self.pages.pop(key).close()    # каждые 30 мин +1 вкладка сайта в браузере программы)
+            except Exception:
+                pass
             return None
         if key in getattr(self, 'parked', set()) and r.get('s') in (0, 401, 403):
             # -153: с облегчённой вкладки запрос не прошёл — сайт откроется заново как раньше и больше не паркуется
@@ -2308,6 +2330,24 @@ def event_plus_command(event_id, kind=0):
     return ['event.plus', base64.b64encode(struct.pack('<IB', event_id, kind)).decode()]
 
 
+# -155: поток Винлайна без сайта. Отчёт 02.12 20:17: вкладка Винлайна — 27 тыс. элементов, 11% ядра (самая тяжёлая):
+# сайт перерисовывает линию на каждое изменение (~3 раза в секунду). Программе нужен только поток websocket, а он
+# устроен просто (winline_protocol.md): после открытия сайт шлёт 5 текстовых команд (INIT_COMMANDS), дальше сервер
+# сам присылает всё; «getdate» — если 5 с тишины. Тот же поток открывается с robots.txt Винлайна (тот же адрес и
+# куки), сайт не грузится. Закрытие 4001 (нужна капча) / 4003 (проверка IP) — не переподключаемся: программа вернёт сайт.
+WL_WS_JS = """([url, cmds]) => { if (window.__wl) return 'уже';
+  window.__wlclose = null; window.__wln = 0;
+  const go = () => { const ws = new WebSocket(url); ws.binaryType = 'arraybuffer'; window.__wl = ws; let last = Date.now();
+    ws.onopen = () => { last = Date.now(); for (const c of cmds) ws.send(c); };
+    ws.onmessage = () => { last = Date.now(); window.__wln++; };
+    const t = setInterval(() => { if (ws.readyState !== 1) return;
+      if (Date.now() - last > 40000) { ws.close(); return; }
+      if (Date.now() - last > 5000) ws.send('getdate'); }, 2500);
+    ws.onclose = (e) => { clearInterval(t); window.__wlclose = e.code;
+      if (e.code !== 4001 && e.code !== 4003) setTimeout(go, 3000); }; };
+  go(); return 'ok'; }"""
+
+
 class WinlineFeed:
     """Винлайн напрямую: страница линии футбола в браузере программы, кадры websocket data_ng → WinlineLine.
     Ничего не отправляет сама — подписку делает сайт. Интерфейс как у DirectFeed (для direct_values_for)."""
@@ -2352,6 +2392,28 @@ class WinlineFeed:
         self.page.wait_for_timeout(5000)
         self.page_url = self.page.url
         log(f'Винлайн: сайт открыт, кадров получено {len(self.queue)}')
+        self.light_start()
+
+    def light_start(self):
+        """-155: вкладка → robots.txt Винлайна, там свой поток (WL_WS_JS). Нет кадров 20 с — сайт обратно, без облегчения."""
+        self.parked = False
+        if not WL_LIGHT or getattr(self, 'no_park', False) or not park_feed(self, self.name):
+            return False
+        self.line, self.queue, self.started = WinlineLine(), [], time.time()
+        try:
+            self.page.evaluate(WL_WS_JS, [WS_URL, INIT_COMMANDS])
+            for _ in range(20):
+                self.page.wait_for_timeout(1000)
+                if self.queue:
+                    break
+        except Exception as e:
+            self.last_error = str(e).splitlines()[0][:120]
+        if not self.queue:
+            unpark(self, self.name, 'свой поток не дал кадров за 20 с')
+            self.line, self.queue, self.started = WinlineLine(), [], time.time()
+            return False
+        log(f'Винлайн: свой поток без сайта, кадров за первые секунды {len(self.queue)}')
+        return True
 
     def poll(self):
         try:
@@ -2372,6 +2434,13 @@ class WinlineFeed:
         if time.time() - max(self.last_frame, self.started) > 90:
             self.line = WinlineLine()
             self.started = time.time()
+            if getattr(self, 'parked', False):         # -155: свой поток встал (или 4001/4003) — сайт обратно
+                try:
+                    code = self.page.evaluate('() => window.__wlclose')
+                except Exception:
+                    code = None
+                unpark(self, self.name, f'свой поток встал (код закрытия {code})')
+                raise RuntimeError('от Винлайна нет данных 90 с — открыт сайт')
             self.page.reload(wait_until='domcontentloaded', timeout=90000)     # поток встал — открыть заново
             raise RuntimeError('от Винлайна нет данных 90 с — страница открыта заново')
         if not self.line.pm_events:
@@ -4979,6 +5048,15 @@ class Collector:
         except Exception as e:
             self.bcdp = None
             tot = {'error': str(e).splitlines()[0][:100]}
+        allp = []                                   # -154: ВСЕ вкладки браузера программы (видно забытые)
+        try:
+            for ctx in self.browser.contexts:
+                for p in ctx.pages:
+                    allp.append((p.url or '')[:70])
+        except Exception as e:
+            allp.append('ошибка: ' + str(e).splitlines()[0][:80])
+        tot['all_pages'] = allp
+        tot['n_pages'] = len(allp)
         with STATE.lock:
             STATE.status['load'] = {'ts': now_str(), 'pages': out, 'browser': tot}
 
