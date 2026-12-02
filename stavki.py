@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.02-155"
+VERSION = "2026.12.02-156"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -8791,6 +8791,119 @@ def load_config():
     return cfg
 
 
+# -156 (владелец 02.12: «тут вот есть python, а его работу как-то можно облегчить? От чего это зависит?»): замер, на что
+# уходит процессор самой программы. (1) По каждому потоку программы — сколько процессора он взял за 10 мин (у Windows —
+# GetThreadTimes, у Linux — /proc/self/task): это точно. (2) Где именно: отдельный поток 20 раз в секунду смотрит, в какой
+# строке сейчас каждый поток; строки ожидания (сон, ответ сети/браузера) отбрасываются, остальные считаются местом работы
+# (функция программы ← функция внутри) — это приблизительно. Раз в 10 мин — сводка в status.py_load (в отчёт).
+# Сам замер берёт меньше 1% ядра. Поведение программы не меняет.
+PY_WAIT = {'sleep', 'select', 'poll', 'epoll', 'wait', '_wait', 'acquire', 'recv', 'recv_into', 'readinto', 'accept',
+           'read', 'readline', '_run_once', 'serve_forever', 'switch', '_worker', 'run_forever', 'getaddrinfo',
+           'create_connection', 'connect', 'do_handshake'}
+PY_WAIT_LINE = re.compile(r'sleep\(|\.recv|\.accept\(|\.wait\(|wait_for|select\(|urlopen\(|\.join\(|getresponse\(')
+
+
+def thread_cpu(native_id):
+    """процессорное время потока (с) по его системному номеру; None — не удалось"""
+    try:
+        if os.name == 'nt':
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32
+            k32.OpenThread.restype = wintypes.HANDLE
+            k32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            h = k32.OpenThread(0x0800, False, native_id)          # THREAD_QUERY_LIMITED_INFORMATION
+            if not h:
+                return None
+            try:
+                ft = [wintypes.FILETIME() for _ in range(4)]
+                if not k32.GetThreadTimes(h, *[ctypes.byref(x) for x in ft]):
+                    return None
+                return sum(((x.dwHighDateTime << 32) | x.dwLowDateTime) for x in ft[2:]) / 1e7
+            finally:
+                k32.CloseHandle(h)
+        with open(f'/proc/self/task/{native_id}/stat') as f:
+            parts = f.read().rsplit(')', 1)[1].split()
+        return (int(parts[11]) + int(parts[12])) / os.sysconf('SC_CLK_TCK')
+    except Exception:
+        return None
+
+
+def py_waiting(fr):
+    if fr.f_code.co_name in PY_WAIT:
+        return True
+    try:
+        import linecache
+        return bool(PY_WAIT_LINE.search(linecache.getline(fr.f_code.co_filename, fr.f_lineno) or ''))
+    except Exception:
+        return False
+
+
+class PySampler:
+    STEP, WINDOW = 0.05, 600
+
+    def __init__(self):
+        self.reset(time.time())
+        self.last = None
+
+    def threads(self):
+        return {t.ident: (re.sub(r'^Thread-\d+ ', '', t.name), getattr(t, 'native_id', None)) for t in threading.enumerate()}
+
+    def reset(self, now):
+        self.t0, self.cpu0, self.n = now, time.process_time(), 0
+        self.where = collections.Counter()
+        self.tcpu0 = {}
+        for name, nid in self.threads().values():
+            c = thread_cpu(nid) if nid else None
+            if c is not None:
+                self.tcpu0[(name, nid)] = c
+
+    def sample(self):
+        me = threading.get_ident()
+        names = self.threads()
+        self.n += 1
+        for tid, fr in sys._current_frames().items():
+            if tid == me or py_waiting(fr):
+                continue
+            own, f = None, fr
+            while f is not None:
+                if f.f_code.co_filename.endswith('stavki.py'):
+                    own = f.f_code.co_name
+                    break
+                f = f.f_back
+            mod = os.path.basename(fr.f_code.co_filename).replace('.py', '')
+            tname = names.get(tid, ('?',))[0]
+            self.where[f'{tname}: {own or "—"} ← {mod}.{fr.f_code.co_name}'] += 1
+
+    def summary(self, now):
+        dt = max(1e-6, now - self.t0)
+        thr = {}
+        for (name, nid), c0 in self.tcpu0.items():
+            c = thread_cpu(nid)
+            if c is not None:
+                thr[name] = round(thr.get(name, 0) + 100 * (c - c0) / dt, 1)
+        k = 100.0 / max(1, self.n)
+        return {'ts': now_str(), 'minutes': round(dt / 60, 1),
+                'cpu_pct_one_core': round(100 * (time.process_time() - self.cpu0) / dt, 1),
+                'threads_cpu_pct': dict(sorted(thr.items(), key=lambda kv: -kv[1])[:12]),
+                'top_busy_pct': [(w, round(c * k, 1)) for w, c in self.where.most_common(25)]}
+
+    def run(self):
+        while True:
+            time.sleep(self.STEP)
+            try:
+                self.sample()
+                now = time.time()
+                if now - self.t0 >= self.WINDOW:
+                    self.last = self.summary(now)
+                    with STATE.lock:
+                        STATE.status['py_load'] = self.last
+                    self.reset(now)
+            except Exception as e:
+                log('замер нагрузки программы: ' + str(e).splitlines()[0][:100])
+                time.sleep(5)
+
+
 def main():
     global MY_BOOKMAKERS, STATS_DB, STATS_STAKE
     cfg = load_config()
@@ -8832,6 +8945,7 @@ def main():
             pass
     threading.Thread(target=update_checker, daemon=True).start()
     threading.Thread(target=stats_loop, daemon=True).start()
+    threading.Thread(target=PySampler().run, daemon=True, name='замер').start()      # -156
     global COLLECTOR
     COLLECTOR = Collector(cfg, con)
     COLLECTOR.run()
