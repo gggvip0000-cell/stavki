@@ -88,6 +88,7 @@ C.load_step()
 ld = S.STATE.status['load']
 print('4) нагрузка:', json.dumps(ld, ensure_ascii=False)[:600])
 assert ld['pages']['odds.ru']['heap_mb'] >= 0 and ld['pages']['PARI']['nodes'] > 0 and ld['pages']['Pinnacle'] == {'closed': True}
+assert ld['browser']['n_pages'] == 4, ld['browser']
 assert ld['pages']['PARI']['cpu_pct'] is not None and ld['browser'].get('processes'), ld
 br.close(); pw.stop()
 print('ВСЁ ОК')

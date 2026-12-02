@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.02-153"
+VERSION = "2026.12.02-154"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -1390,7 +1390,10 @@ class ExtStats:
             r = self.pages[key].evaluate(PAGE_FETCH_JS, url)
         except Exception as e:
             self.last_error = f'{key}: {str(e).splitlines()[0][:100]}'
-            self.pages.pop(key, None)          # страница сломалась — откроется заново
+            try:                               # -154: сломанную страницу закрыть (раньше оставалась открытой навсегда —
+                self.pages.pop(key).close()    # каждые 30 мин +1 вкладка сайта в браузере программы)
+            except Exception:
+                pass
             return None
         if key in getattr(self, 'parked', set()) and r.get('s') in (0, 401, 403):
             # -153: с облегчённой вкладки запрос не прошёл — сайт откроется заново как раньше и больше не паркуется
@@ -4979,6 +4982,15 @@ class Collector:
         except Exception as e:
             self.bcdp = None
             tot = {'error': str(e).splitlines()[0][:100]}
+        allp = []                                   # -154: ВСЕ вкладки браузера программы (видно забытые)
+        try:
+            for ctx in self.browser.contexts:
+                for p in ctx.pages:
+                    allp.append((p.url or '')[:70])
+        except Exception as e:
+            allp.append('ошибка: ' + str(e).splitlines()[0][:80])
+        tot['all_pages'] = allp
+        tot['n_pages'] = len(allp)
         with STATE.lock:
             STATE.status['load'] = {'ts': now_str(), 'pages': out, 'browser': tot}
 
