@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.03-159"
+VERSION = "2026.12.04-160"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -1307,6 +1307,7 @@ PAGE_FETCH_JS = """async (u) => { try { const r = await fetch(u, {credentials: '
 # Python занят). Картинки выключены раньше (BROWSER_ARGS). Стили — только у FotMob и Sofascore: их страницы и так не рисуются,
 # данные программа берёт своими запросами. Сайты контор (их проверки и куки) и капча не трогаются.
 BLOCK_JUNK = True
+GC_EVERY = 300                     # -160: раз в 5 мин вкладки программы убирают мусор в памяти
 JUNK_FONT = r'\.(woff2?|ttf|otf|eot)(\?|#|$)'
 JUNK_MEDIA = r'\.(mp4|webm|m3u8|mp3|ogg|wav)(\?|#|$)'
 JUNK_AD = (r'^https?://[^/?#]*(doubleclick|googlesyndication|google-analytics|googletagmanager|googletagservices|'
@@ -5090,6 +5091,35 @@ class Collector:
         if changed:
             self.con.commit()
 
+    def gc_step(self):
+        """-160 (отчёт 04.12 01:56: скрытый Chrome растёт ~100–150 МБ/ч, хотя вкладки облегчены): страница, которая сама
+        запрашивает большие ответы (линия Олимпа ~5 МБ, росписи матчей, пакеты odds.ru, матчи дня FotMob), копит в памяти
+        отработанные ответы — браузер вкладки без окна убирает мусор лениво. Проверено в настоящем браузере: 450 ответов по 1 МБ —
+        без уборки 162 → 850 МБ и растёт, с уборкой раз в пачку — 162 → ~410 МБ и стоит. Раз в 5 мин программа просит каждую
+        свою вкладку убрать мусор (HeapProfiler.collectGarbage). Данные и работа страниц не меняются."""
+        now = time.time()
+        if now - getattr(self, 'gc_ts', 0) < GC_EVERY or self.browser is None:
+            return
+        self.gc_ts = now
+        if not hasattr(self, 'cdp'):
+            self.cdp = {}
+        pages = [self.page, self.pin.page] + [f.page for f in self.feeds] + list(self.ext.pages.values())
+        n = 0
+        for pg in pages:
+            if pg is None:
+                continue
+            try:
+                cs = self.cdp.get(id(pg))
+                if cs is None:
+                    cs = self.cdp[id(pg)] = pg.context.new_cdp_session(pg)
+                    cs.send('Performance.enable')
+                cs.send('HeapProfiler.collectGarbage')
+                n += 1
+            except Exception:
+                self.cdp.pop(id(pg), None)
+        with STATE.lock:
+            STATE.status['gc'] = {'ts': now_str(), 'pages': n}
+
     def load_step(self):
         """-153: сколько ест каждая вкладка программы (раз в 10 мин) → status.load (в отчёт): память скриптов страницы (МБ),
         число элементов страницы и доля одного ядра процессора за прошедшие 10 мин; всё вместе — по процессам браузера."""
@@ -6345,6 +6375,11 @@ class Collector:
             matches = dict(STATE.matches)
             odds_data = {k: dict(v) for k, v in STATE.odds_data.items()}
         new, matched, urgent, cover = {}, 0, [], set()
+        # -160 (владелец 03.12: «за всё это время ни одной ставки не нашлось, нормально?»; у Олимпа после смены сайта кандидатов
+        # в журнал в 4–6 раз меньше): что контора даёт по сопоставленным матчам — линий тотала/форы на матч, сколько цен есть
+        # у Pinnacle на той же линии, сколько с перевесом ≥3% и сколько из них свежие (≤2 мин) → status.cover (в отчёт)
+        cv = collections.Counter()
+        lines_per = collections.defaultdict(list)
         evs = f.football()
         for ev in evs:
             mid = f.match_to_oddsru(ev, matches)
@@ -6354,11 +6389,26 @@ class Collector:
             cover.add(mid)
             fair = fair_for(mid, odds_data.get(mid, {}))
             if not fair:
+                cv['матчей без цены Pinnacle'] += 1
                 continue
             jk = f.journal_keys(ev['id']) if hasattr(f, 'journal_keys') else set()
-            for key, bo in f.odds_of(ev['id']).items():
+            oo = f.odds_of(ev['id'])
+            cv['матчей с ценой Pinnacle'] += 1
+            for fam in ('total', 'ah', 'c_total', 'c_tt1', 'c_tt2'):
+                lines_per[fam].append(sum(1 for kk in oo if kk[0] == fam))
+            age = now - (f.touched.get(ev['id'], f.last_full) or now)
+            for key, bo in oo.items():
+                part = 'угловые' if key[0].startswith('c') else '1-й тайм' if key[0].startswith('h1') else 'матч'
+                cv[part + ': рынков у конторы'] += 1
                 if key not in fair:
                     continue
+                cv[part + ': есть у Pinnacle'] += 1
+                for i, odd in enumerate(bo):
+                    r0 = true_ev(fair, key[0], key[1], i, odd) if len(bo) == len(fair[key][0]) else None
+                    if r0 and r0[0] >= 0.03:
+                        cv[part + ': перевес ≥3%'] += 1
+                        if age <= OLIMP_MAX_AGE:
+                            cv[part + ': перевес ≥3%, цена ≤2 мин'] += 1
                 p, po, pts = fair[key]
                 if len(bo) != len(p):
                     continue
@@ -6403,6 +6453,10 @@ class Collector:
                 if mm:
                     mm['last_update'] = 0
             STATE.direct_cover[f.name] = cover
+            cvd = dict(cv)
+            cvd['линий на матч (среднее)'] = {fam: round(sum(v) / len(v), 2) for fam, v in lines_per.items() if v}
+            cvd['ts'] = now_str()
+            STATE.status.setdefault('cover', {})[f.name] = cvd
             STATE.status['feeds'][f.name] = {'last_ok': f.last_ok, 'events': len(evs), 'matched': matched,
                                              'host': f.host, 'error': '', 'fails': 0}
         for mid in set(urgent):
@@ -6797,6 +6851,10 @@ class Collector:
                                 self.wl_recon = winline_event_recon(self.browser, wl)
                             except Exception as e:
                                 self.wl_recon = {'error': str(e).splitlines()[0][:200]}
+                    try:
+                        self.gc_step()                      # -160
+                    except Exception as e:
+                        log('уборка памяти вкладок: ' + str(e).splitlines()[0][:120])
                     try:
                         self.load_step()
                     except Exception as e:
