@@ -79,7 +79,7 @@ except RuntimeError: pass
 assert len(pg.answers) < 5                    # через 5 мин снова спросил
 # сайт переехал: запасной адрес — тот же путь на новом адресе страницы
 f2 = S.OlimpFeed(); f2.page_api = []; f2.page_url = 'https://olimp-new.bet/line/futbol-1'
-assert f2.api_bases() == ['https://olimp-new.bet/platform-api/'], f2.api_bases()
+assert f2.api_bases() == ['https://olimp-new.bet/platform-api/', 'https://olimp.bet/platform-api/'], f2.api_bases()  # -157: + olimp.bet без www
 f3 = S.OlimpFeed(); f3.page_api = []; f3.page_url = 'https://www.olimp.bet/line/football-100'
-assert f3.api_bases() == []
+assert f3.api_bases() == ['https://olimp.bet/platform-api/'], f3.api_bases()   # -157
 print('ВСЁ ОК')
