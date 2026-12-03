@@ -89,6 +89,9 @@ ld = S.STATE.status['load']
 print('4) нагрузка:', json.dumps(ld, ensure_ascii=False)[:600])
 assert ld['pages']['odds.ru']['heap_mb'] >= 0 and ld['pages']['PARI']['nodes'] > 0 and ld['pages']['Pinnacle'] == {'closed': True}
 assert ld['browser']['n_pages'] == 4, ld['browser']
+mh = ld['browser']['mem_hist']
+assert len(mh) == 2 and mh[-1][2] > 30 and mh[-1][3] > 50 and mh[-1][4] >= 3, mh   # -158: Node, Chrome, процессы
+print('   память:', ld['browser']['mem_mb'])
 assert ld['pages']['PARI']['cpu_pct'] is not None and ld['browser'].get('processes'), ld
 br.close(); pw.stop()
 print('ВСЁ ОК')
