@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.02-156"
+VERSION = "2026.12.03-157"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -846,7 +846,11 @@ class PinnacleFeed:
         if self.mode == 'thread':
             return self.http_get(path)
         r = self.page.context.request.get(PIN_API + path, headers=self.headers, timeout=15000)
-        st, body = r.status, None
+        try:                                    # -157: ответ освободить, иначе его тело живёт в браузере до закрытия
+            st, body = r.status, None
+            txt = r.text() if st == 200 else None
+        finally:
+            api_dispose(r)
         if st != 200:
             # -116: как сам сайт — запросом изнутри страницы (её адрес, её куки)
             hd = {k: v for k, v in self.headers.items() if k.lower() in ('x-api-key', 'x-device-uuid', 'accept')}
@@ -862,7 +866,7 @@ class PinnacleFeed:
                 body = rr.get('t')
             else:
                 raise RuntimeError(f'Pinnacle ответил {st} на {path[:60]}')
-        j = json.loads(body if body is not None else r.text())
+        j = json.loads(body if body is not None else txt)
         if not isinstance(j, list):
             raise RuntimeError(f'Pinnacle прислал не то на {path[:60]}')
         return j
@@ -1109,6 +1113,10 @@ class DirectFeed:
         self.page.on('request', on_req)
         self.page.goto(self.book['site'], wait_until='domcontentloaded', timeout=timeout)
         self.page.wait_for_timeout(6000)
+        try:
+            self.page.remove_listener('request', on_req)    # -157: дальше не нужен (каждый запрос — лишнее событие)
+        except Exception:
+            pass
         self.page_url = self.page.url
         if seen:
             m = re.match(r'(https://[^/]+(?:/ma)?)/events/', seen[0])
@@ -1121,7 +1129,10 @@ class DirectFeed:
         site = self.book['site'].rstrip('/')
         try:
             r = self.page.context.request.get(url, headers={'Referer': site + '/', 'Origin': site}, timeout=30000)
-            status, text = r.status, r.text()
+            try:
+                status, text = r.status, r.text()
+            finally:
+                api_dispose(r)                  # -157
         except Exception as e:
             res = self.page.evaluate(FETCH_JS, url)      # запасной путь — как это делает сам сайт
             status, text = res['status'], res['text']
@@ -1287,6 +1298,16 @@ class DirectFeed:
 SOFA_API = 'https://www.sofascore.com/api/v1'
 PAGE_FETCH_JS = """async (u) => { try { const r = await fetch(u, {credentials: 'include'});
     return {s: r.status, t: await r.text()} } catch (e) { return {s: 0, t: String(e)} } }"""
+
+
+def api_dispose(r):
+    """-157 (отчёт 03.12 19:37, снимок владельца: Node.js — 2.36 ГБ, Python — 690 МБ после суток работы): ответ запроса
+    context.request (PARI раз в несколько секунд) держит тело в памяти браузера до закрытия страницы, если его не освободить
+    (справка Playwright: APIResponse.dispose). Освобождаем сразу после чтения."""
+    try:
+        r.dispose()
+    except Exception:
+        pass
 
 
 def park_page(page, name):
@@ -2743,6 +2764,9 @@ class OlimpFeed:
         """-150: открыть страницу линии и подождать, пока новый сайт сделает свои запросы (он тяжелее старого: 19:54
         «Page.goto: Timeout 60000ms exceeded»); список матчей пролистать — сайт догружает линию при прокрутке"""
         self.page_api, self.net, self.ws = [], [], []
+        evs = (('request', self._on_request), ('response', self._on_response), ('websocket', self._on_ws))
+        for ev, fn in evs:                      # -157: слушать запросы сайта только пока он открывается
+            self.page.on(ev, fn)
         try:
             self.page.goto(self.SITE, wait_until='commit', timeout=timeout)
         except Exception as e:
@@ -2767,6 +2791,11 @@ class OlimpFeed:
                          api_alt=self.api_bases(), net=self.net, ws=self.ws, opened=now_str(), samples=self.samples)
         if self.event_visit is None and self.SAMPLES:
             self.visit_event()
+        for ev, fn in evs:
+            try:
+                self.page.remove_listener(ev, fn)
+            except Exception:
+                pass
         return body
 
     def visit_event(self):
@@ -2805,13 +2834,11 @@ class OlimpFeed:
         if m:
             tail = re.sub(r'^https?://[^/?#]+', '', self.API)
             out.append(m.group(1) + tail)
+        out += ['https://olimp.bet/platform-api/', 'https://www.olimp.bet/platform-api/']     # -157
         return [b for i, b in enumerate(out) if b != self.API and b not in out[:i]]
 
     def start(self, browser, timeout=90000):
         self.page = browser.new_page(locale='ru-RU')
-        self.page.on('request', self._on_request)
-        self.page.on('response', self._on_response)
-        self.page.on('websocket', self._on_ws)
         body = self.open_site(timeout)
         if re.search(r'не робот|капч|captcha', body, re.I):
             self.blocked = True
@@ -2822,6 +2849,17 @@ class OlimpFeed:
     def get(self, path):
         r = self.page.evaluate(PAGE_FETCH_JS, self.API + path) or {}
         t = r.get('t') or ''
+        if r.get('s') == 0:
+            # -157 (отчёт 03.12 19:37: с 13:25 «TypeError: Failed to fetch (www.olimp.bet)» 2804 раза подряд, страница — на
+            # olimp.bet без www): запрос не дошёл (сеть или запрет чужого адреса) — тот же путь по другим адресам Олимпа
+            for base in self.api_bases()[:4]:
+                r2 = self.page.evaluate(PAGE_FETCH_JS, base + path) or {}
+                t2 = r2.get('t') or ''
+                if r2.get('s') == 200 and t2.lstrip()[:1] in ('{', '['):
+                    log(f'Олимп: адрес данных сменился — {self.API} → {base}')
+                    self.stat['api_switch'] = {'ts': now_str(), 'from': self.API, 'to': base, 'why': str(t)[:120]}
+                    self.API = self.stat['api'] = base
+                    return t2
         if r.get('s') != 200:
             raise RuntimeError(f"Олимп ответил {r.get('s')}: {str(r.get('t'))[:80]}")
         if not t.lstrip()[:1] in ('{', '['):
@@ -5057,6 +5095,9 @@ class Collector:
             allp.append('ошибка: ' + str(e).splitlines()[0][:80])
         tot['all_pages'] = allp
         tot['n_pages'] = len(allp)
+        mem = {'python': proc_mem_mb(os.getpid())}     # -157: память самой программы и посредника браузера (Node.js)
+        mem['node'] = [proc_mem_mb(pid) for pid in child_pids('node')]
+        tot['mem_mb'] = mem
         with STATE.lock:
             STATE.status['load'] = {'ts': now_str(), 'pages': out, 'browser': tot}
 
@@ -8797,7 +8838,7 @@ def load_config():
 # строке сейчас каждый поток; строки ожидания (сон, ответ сети/браузера) отбрасываются, остальные считаются местом работы
 # (функция программы ← функция внутри) — это приблизительно. Раз в 10 мин — сводка в status.py_load (в отчёт).
 # Сам замер берёт меньше 1% ядра. Поведение программы не меняет.
-PY_WAIT = {'sleep', 'select', 'poll', 'epoll', 'wait', '_wait', 'acquire', 'recv', 'recv_into', 'readinto', 'accept',
+PY_WAIT = {'sleep', 'select', 'poll', '_poll', 'epoll', 'wait', '_wait', 'acquire', 'recv', 'recv_into', 'readinto', 'accept',
            'read', 'readline', '_run_once', 'serve_forever', 'switch', '_worker', 'run_forever', 'getaddrinfo',
            'create_connection', 'connect', 'do_handshake'}
 PY_WAIT_LINE = re.compile(r'sleep\(|\.recv|\.accept\(|\.wait\(|wait_for|select\(|urlopen\(|\.join\(|getresponse\(')
@@ -8827,6 +8868,85 @@ def thread_cpu(native_id):
         return (int(parts[11]) + int(parts[12])) / os.sysconf('SC_CLK_TCK')
     except Exception:
         return None
+
+
+def proc_mem_mb(pid):
+    """-157: память процесса (МБ): рабочий набор и выделенная им (Windows — K32GetProcessMemoryInfo, Linux — /proc)"""
+    try:
+        if os.name == 'nt':
+            import ctypes
+            from ctypes import wintypes
+
+            class PMC(ctypes.Structure):
+                _fields_ = [('cb', wintypes.DWORD), ('PageFaultCount', wintypes.DWORD)] + [
+                    (n, ctypes.c_size_t) for n in ('PeakWorkingSetSize', 'WorkingSetSize', 'QuotaPeakPagedPoolUsage',
+                                                   'QuotaPagedPoolUsage', 'QuotaPeakNonPagedPoolUsage',
+                                                   'QuotaNonPagedPoolUsage', 'PagefileUsage', 'PeakPagefileUsage',
+                                                   'PrivateUsage')]
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            h = k32.OpenProcess(0x1000 | 0x0010, False, pid)
+            if not h:
+                return None
+            try:
+                c = PMC()
+                c.cb = ctypes.sizeof(PMC)
+                if not k32.K32GetProcessMemoryInfo(h, ctypes.byref(c), c.cb):
+                    return None
+                return {'ws': round(c.WorkingSetSize / 2 ** 20), 'private': round(c.PrivateUsage / 2 ** 20)}
+            finally:
+                k32.CloseHandle(h)
+        with open(f'/proc/{pid}/status') as f:
+            st = dict(l.split(':', 1) for l in f if ':' in l)
+        return {'ws': round(int(st['VmRSS'].split()[0]) / 1024), 'private': round(int(st.get('RssAnon', '0 kB').split()[0]) / 1024)}
+    except Exception:
+        return None
+
+
+def child_pids(name_part):
+    """-157: номера дочерних процессов программы, в имени которых есть name_part (посредник браузера — node)"""
+    me, out = os.getpid(), []
+    try:
+        if os.name == 'nt':
+            import ctypes
+            from ctypes import wintypes
+
+            class PE(ctypes.Structure):
+                _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD), ('th32ProcessID', wintypes.DWORD),
+                            ('th32DefaultHeapID', ctypes.c_size_t), ('th32ModuleID', wintypes.DWORD),
+                            ('cntThreads', wintypes.DWORD), ('th32ParentProcessID', wintypes.DWORD),
+                            ('pcPriClassBase', ctypes.c_long), ('dwFlags', wintypes.DWORD),
+                            ('szExeFile', ctypes.c_wchar * 260)]
+            k32 = ctypes.windll.kernel32
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+            if not snap or snap == wintypes.HANDLE(-1).value:
+                return out
+            try:
+                e = PE()
+                e.dwSize = ctypes.sizeof(PE)
+                ok = k32.Process32FirstW(snap, ctypes.byref(e))
+                while ok:
+                    if e.th32ParentProcessID == me and name_part in e.szExeFile.lower():
+                        out.append(e.th32ProcessID)
+                    ok = k32.Process32NextW(snap, ctypes.byref(e))
+            finally:
+                k32.CloseHandle(snap)
+            return out
+        for d in os.listdir('/proc'):
+            if d.isdigit():
+                try:
+                    with open(f'/proc/{d}/stat') as f:
+                        txt = f.read()
+                    nm, rest = txt.split('(', 1)[1].rsplit(')', 1)
+                    if int(rest.split()[1]) == me and name_part in nm.lower():
+                        out.append(int(d))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return out
 
 
 def py_waiting(fr):
