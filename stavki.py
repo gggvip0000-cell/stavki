@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.03-158"
+VERSION = "2026.12.03-159"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -780,6 +780,7 @@ class PinnacleFeed:
         сохранённый, иначе открытый; пробуются по очереди. Записывается, что получила от Pinnacle сама страница
         (её собственные запросы к API): отказ и ей — дело в адресе (VPN), а не в программе."""
         self.page = browser.new_page(locale='en-US')
+        lighten_page(self.page, 'Pinnacle')         # -159
         hdr = {}
         seen = []                               # ответы API на запросы самой страницы: (код, адрес)
 
@@ -1105,6 +1106,7 @@ class DirectFeed:
 
     def start(self, browser, timeout=90000):
         self.page = browser.new_page(locale='ru-RU')
+        lighten_page(self.page, self.name)          # -159
         seen = []
 
         def on_req(r):
@@ -1300,6 +1302,55 @@ PAGE_FETCH_JS = """async (u) => { try { const r = await fetch(u, {credentials: '
     return {s: r.status, t: await r.text()} } catch (e) { return {s: 0, t: String(e)} } }"""
 
 
+# -159 (шаг 2 облегчения): не грузить на сайтах шрифты, видео/звук, рекламу и счётчики. Отсекается по образцу адреса:
+# браузер сам решает, какой запрос отдать программе, остальные идут без задержки (проверено: обычный запрос 7 мс, пока
+# Python занят). Картинки выключены раньше (BROWSER_ARGS). Стили — только у FotMob и Sofascore: их страницы и так не рисуются,
+# данные программа берёт своими запросами. Сайты контор (их проверки и куки) и капча не трогаются.
+BLOCK_JUNK = True
+JUNK_FONT = r'\.(woff2?|ttf|otf|eot)(\?|#|$)'
+JUNK_MEDIA = r'\.(mp4|webm|m3u8|mp3|ogg|wav)(\?|#|$)'
+JUNK_AD = (r'^https?://[^/?#]*(doubleclick|googlesyndication|google-analytics|googletagmanager|googletagservices|'
+           r'adservice\.google|amazon-adsystem|criteo|taboola|outbrain|mc\.yandex|an\.yandex|top-fwz|scorecardresearch|'
+           r'hotjar|onesignal|adnxs|rubiconproject|pubmatic|openx|casalemedia|teads|smartadserver|quantserve|chartbeat|'
+           r'clarity\.ms|adform|adfox|betweendigital|admixer|sentry|bidswitch|adriver|top\.mail\.ru|tns-counter|cxense|'
+           r'permutive|moatads|everesttech|seedtag|connect\.facebook|facebook\.net|tiktok)[^/?#]*')
+# образец без именованных групп: его проверяет сам браузер (синтаксис JS), а не программа
+JUNK_RE = re.compile('|'.join((JUNK_FONT, JUNK_MEDIA, JUNK_AD)), re.I)
+CSS_RE = re.compile(r'\.css(\?|#|$)', re.I)
+
+
+def lighten_page(page, name, css=False):
+    """-159: отсечь на странице лишнее (JUNK_RE, у FotMob/Sofascore — и стили); счётчик отсечённого — в status.blocked"""
+    if not BLOCK_JUNK or page is None:
+        return
+
+    def kind_of(u):
+        if re.search(JUNK_FONT, u, re.I):
+            return 'шрифт'
+        if re.search(JUNK_MEDIA, u, re.I):
+            return 'видео/звук'
+        return 'реклама/счётчик' if re.search(JUNK_AD, u, re.I) else 'стиль'
+
+    def handler(route):
+        try:
+            k = kind_of(route.request.url)
+            with STATE.lock:
+                b = STATE.status.setdefault('blocked', {}).setdefault(name, {})
+                b[k] = b.get(k, 0) + 1
+        except Exception:
+            pass
+        try:
+            route.abort()
+        except Exception:
+            pass
+    try:
+        page.route(JUNK_RE, handler)
+        if css:
+            page.route(CSS_RE, handler)
+    except Exception as e:
+        log(f'{name}: отсечение лишнего не включилось ({str(e).splitlines()[0][:80]})')
+
+
 def api_dispose(r):
     """-157 (отчёт 03.12 19:37, снимок владельца: Node.js — 2.36 ГБ, Python — 690 МБ после суток работы): ответ запроса
     context.request (PARI раз в несколько секунд) держит тело в памяти браузера до закрытия страницы, если его не освободить
@@ -1407,6 +1458,7 @@ class ExtStats:
         self.page_try[key] = time.time()
         try:
             p = browser.new_page(locale='ru-RU')
+            lighten_page(p, key, css=True)          # -159: страница статистики не рисуется — стили не нужны
             p.goto(url, wait_until='domcontentloaded', timeout=60000)
             p.wait_for_timeout(4000)
             self.pages[key] = p
@@ -2396,6 +2448,7 @@ class WinlineFeed:
 
     def start(self, browser, timeout=90000):
         self.page = browser.new_page(locale='ru-RU')
+        lighten_page(self.page, self.name)          # -159
 
         def on_ws(ws):
             if 'data_ng' not in ws.url:
@@ -2839,6 +2892,7 @@ class OlimpFeed:
 
     def start(self, browser, timeout=90000):
         self.page = browser.new_page(locale='ru-RU')
+        lighten_page(self.page, self.name)          # -159
         body = self.open_site(timeout)
         if re.search(r'не робот|капч|captcha', body, re.I):
             self.blocked = True
@@ -4885,6 +4939,7 @@ class Collector:
         if self.browser is None:
             raise RuntimeError('не удалось запустить браузер')
         self.page = self.browser.new_page(locale='ru-RU')
+        lighten_page(self.page, 'odds.ru')          # -159
         self.page.goto('https://odds.ru/football/', wait_until='domcontentloaded', timeout=90000)
         self.page.wait_for_timeout(5000)
         log('браузер открыт, odds.ru загружен')
