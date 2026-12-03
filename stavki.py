@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.03-157"
+VERSION = "2026.12.03-158"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -5095,9 +5095,15 @@ class Collector:
             allp.append('ошибка: ' + str(e).splitlines()[0][:80])
         tot['all_pages'] = allp
         tot['n_pages'] = len(allp)
-        mem = {'python': proc_mem_mb(os.getpid())}     # -157: память самой программы и посредника браузера (Node.js)
-        mem['node'] = [proc_mem_mb(pid) for pid in child_pids('node')]
+        mem = prog_memory()                         # -157/-158: память Python, Node.js и скрытого браузера
         tot['mem_mb'] = mem
+        # -158: история памяти — раз в 10 мин, последние 24 ч (рост от часа к часу виден по одному отчёту)
+        hist = getattr(self, 'mem_hist', [])
+        hist.append([now_str(), mem['python'].get('ws'), mem['node']['ws'], mem['chrome']['ws'], mem['chrome']['n'],
+                     mem['python'].get('private'), mem['node']['private'], mem['chrome']['private']])
+        self.mem_hist = hist[-144:]
+        tot['mem_hist_cols'] = 'время, Python, Node, Chrome, процессов Chrome (рабочий набор МБ); Python, Node, Chrome (выделено МБ)'
+        tot['mem_hist'] = self.mem_hist
         with STATE.lock:
             STATE.status['load'] = {'ts': now_str(), 'pages': out, 'browser': tot}
 
@@ -8904,9 +8910,9 @@ def proc_mem_mb(pid):
         return None
 
 
-def child_pids(name_part):
-    """-157: номера дочерних процессов программы, в имени которых есть name_part (посредник браузера — node)"""
-    me, out = os.getpid(), []
+def proc_table():
+    """-158: все процессы машины: {pid: (родитель, имя в нижнем регистре)} (Windows — Toolhelp32, Linux — /proc)"""
+    out = {}
     try:
         if os.name == 'nt':
             import ctypes
@@ -8928,8 +8934,7 @@ def child_pids(name_part):
                 e.dwSize = ctypes.sizeof(PE)
                 ok = k32.Process32FirstW(snap, ctypes.byref(e))
                 while ok:
-                    if e.th32ParentProcessID == me and name_part in e.szExeFile.lower():
-                        out.append(e.th32ProcessID)
+                    out[e.th32ProcessID] = (e.th32ParentProcessID, e.szExeFile.lower())
                     ok = k32.Process32NextW(snap, ctypes.byref(e))
             finally:
                 k32.CloseHandle(snap)
@@ -8940,12 +8945,46 @@ def child_pids(name_part):
                     with open(f'/proc/{d}/stat') as f:
                         txt = f.read()
                     nm, rest = txt.split('(', 1)[1].rsplit(')', 1)
-                    if int(rest.split()[1]) == me and name_part in nm.lower():
-                        out.append(int(d))
+                    out[int(d)] = (int(rest.split()[1]), nm.lower())
                 except Exception:
                     pass
     except Exception:
         pass
+    return out
+
+
+def descendants(root, table=None):
+    """-158: все потомки процесса (дети, их дети…): [(pid, имя)]"""
+    table = table if table is not None else proc_table()
+    kids = {}
+    for pid, (pp, nm) in table.items():
+        kids.setdefault(pp, []).append(pid)
+    out, todo = [], [root]
+    while todo:
+        for c in kids.get(todo.pop(), []):
+            if c != root and c not in [x for x, _ in out]:
+                out.append((c, table[c][1]))
+                todo.append(c)
+    return out
+
+
+def child_pids(name_part):
+    """-157: номера дочерних процессов программы, в имени которых есть name_part (посредник браузера — node)"""
+    return [pid for pid, nm in descendants(os.getpid()) if name_part in nm]
+
+
+def prog_memory():
+    """-158: память программы ставок по частям (МБ): Python, посредник Node.js, скрытый браузер (все его процессы)"""
+    out = {'python': proc_mem_mb(os.getpid()) or {}}
+    for key, test in (('node', lambda nm: 'node' in nm), ('chrome', lambda nm: 'chrom' in nm or 'msedge' in nm)):
+        ws = pr = n = 0
+        for pid, nm in descendants(os.getpid()):
+            if test(nm):
+                m = proc_mem_mb(pid) or {}
+                ws += m.get('ws', 0)
+                pr += m.get('private', 0)
+                n += 1
+        out[key] = {'ws': ws, 'private': pr, 'n': n}
     return out
 
 
