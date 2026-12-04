@@ -36,6 +36,7 @@ assert f.match_odds(evs[0])[:3] == [2.49, 3.38, 2.84]
 T[0] = S.ol2_ts(FULL) - 1800; f.comp_ts = {}; f.last_full = T[0] - 60
 f.cdet_try = {u: T[0] for u in f.cev if u != '9427725'}       # остальные угловые спрошены недавно
 f.mdet_try = {u: T[0] for u in f.ev if u != eid}
+f.match_map[eid] = 77                                         # -162: роспись — только сопоставленным матчам
 asked.clear(); f.poll(); print(asked)
 assert any('tournament-ids=' in u for u in asked) and any('/events/9427725?locale=ru' in u for u in asked)
 o = f.odds_of(eid)

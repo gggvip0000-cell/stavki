@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.04-161"
+VERSION = "2026.12.05-162"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -2564,6 +2564,8 @@ OL_MK = {1: ('1x2', 'res'), 5: ('total', 'tot'), 166: ('total', 'tot'), 4: ('ah'
 # основные рынки CLV +5.3%, 79% лучше закрытия, 74 матча); Фонбет = та же линия, что PARI, — только журнал (и лайв/ссылки)
 JOURNAL_ONLY = {'Фонбет'}
 OLIMP_MAX_AGE = 120     # -108: цена Олимпа в журнал — не старше 2 мин (иначе на сайте её могло уже не быть)
+OL2_DET_HOURS = 12      # -162: полная роспись матча Олимпа — для сопоставленных матчей в ближайшие 12 ч
+OL2_DET_PER_POLL = 1    # -162: росписей матча за опрос (опрос раз в ~5 с; ~0.5 МБ каждая — не больше 6 МБ в минуту)
 
 
 def olimp_markets(ev):
@@ -3043,18 +3045,25 @@ class OlimpFeed:
                         self.stat['corner_samples'].append(json.dumps(e, ensure_ascii=False)[:60000])
                 self.stat['corner_details'] += 1
             # -152: в общей линии нового сайта — только центральные тотал и фора; полная роспись матча (все линии, инд. тоталы,
-            # 1-й тайм; ~0.5 МБ) — для матчей в ближайшие 3 ч: ≤1 ч — раз в 90 с, ≤3 ч — раз в 3 мин, по одной за опрос
+            # 1-й тайм; ~0.5 МБ). -162 (отчёт 04.12 06:58: у Олимпа 1 линия тотала и 1 форы на матч против 9 и 7 у PARI, в журнал
+            # 40–66 строк в день против ~350 до переделки сайта): роспись бралась для ЛЮБОГО из ~1600 матчей Олимпа в ближайшие
+            # 3 ч, по одной за опрос — до матчей с ценой Pinnacle очередь почти не доходила. Теперь — только матчи, сопоставленные
+            # с odds.ru (там есть честная цена), в ближайшие 12 ч (OL2_DET_HOURS): ≤1 ч — раз в 90 с, ≤3 ч — 3 мин, дальше 10 мин,
+            # со ставкой с перевесом — 60 с; по одной за опрос (как было), первыми — самые запоздавшие.
             mdue = []
             for eid, e in self.ev.items():
                 left = ol2_ts(e) - now
-                if left <= 60 or left > 3 * 3600:
+                if left <= 60 or left > OL2_DET_HOURS * 3600 or not self.match_map.get(eid):
                     continue
-                every = 90 if left < 3600 else 180
-                if now - self.hot.get('m' + eid, 0) < 600:
+                every = 90 if left < 3600 else (180 if left < 3 * 3600 else 600)
+                hot = now - self.hot.get('m' + eid, 0) < 600
+                if hot:
                     every = 60
-                if now - self.mdet_try.get(eid, 0) > every:
-                    mdue.append((left, eid))
-            for _, eid in sorted(mdue)[:1]:
+                late = now - self.mdet_try.get(eid, 0) - every
+                if late > 0:
+                    mdue.append((0 if hot else 1, -late, eid))
+            self.stat['detail_due'] = len(mdue)
+            for _, _, eid in sorted(mdue)[:OL2_DET_PER_POLL]:
                 self.mdet_try[eid] = now
                 try:
                     e = json.loads(self.get(f'events/{eid}?locale=ru&with-linked-events=true'))
@@ -5226,11 +5235,19 @@ class Collector:
             if getattr(self, 'bcdp', None) is None:
                 self.bcdp = self.browser.new_browser_cdp_session()
             info = self.bcdp.send('SystemInfo.getProcessInfo')
-            by = {}
+            by, procs = {}, []
             for pr in info.get('processInfo') or []:
                 by.setdefault(pr.get('type'), [0, 0.0])
                 by[pr.get('type')][0] += 1
                 by[pr.get('type')][1] += pr.get('cpuTime', 0)
+                try:                                # -162: память каждого процесса браузера — какой из них растёт
+                    procs.append([pr.get('type'), pr.get('id'), (proc_mem_mb(int(pr.get('id'))) or {}).get('private')])
+                except Exception:
+                    pass
+            procs.sort(key=lambda x: -(x[2] or 0))
+            ph = getattr(self, 'proc_hist', [])
+            ph.append([now_str(), procs])
+            self.proc_hist = ph[-144:]
             prev = getattr(self, 'proc_prev', None)
             tot = {'processes': {k: v[0] for k, v in by.items()}, 'cpu_time_s': round(sum(v[1] for v in by.values()), 1)}
             if prev:
@@ -5248,6 +5265,13 @@ class Collector:
             allp.append('ошибка: ' + str(e).splitlines()[0][:80])
         tot['all_pages'] = allp
         tot['n_pages'] = len(allp)
+        tot['proc_hist_cols'] = 'время, [тип процесса, номер, выделено МБ] по убыванию памяти'
+        tot['proc_hist'] = getattr(self, 'proc_hist', [])
+        try:                                        # -162: что живёт в браузере (вкладки, рамки сайтов, фоновые работники)
+            tg = self.bcdp.send('Target.getTargets').get('targetInfos') or []
+            tot['targets'] = [[t.get('type'), (t.get('url') or '')[:90]] for t in tg]
+        except Exception as e:
+            tot['targets'] = ['ошибка: ' + str(e).splitlines()[0][:80]]
         mem = prog_memory()                         # -157/-158: память Python, Node.js и скрытого браузера
         tot['mem_mb'] = mem
         # -158: история памяти — раз в 10 мин, последние 24 ч (рост от часа к часу виден по одному отчёту)

@@ -92,6 +92,10 @@ assert ld['browser']['n_pages'] == 4, ld['browser']
 mh = ld['browser']['mem_hist']
 assert len(mh) == 2 and mh[-1][2] > 30 and mh[-1][3] > 50 and mh[-1][4] >= 3, mh   # -158: Node, Chrome, процессы
 print('   память:', ld['browser']['mem_mb'])
+ph = ld['browser']['proc_hist']                     # -162: память каждого процесса браузера; что живёт в браузере
+assert len(ph) == 2 and any(t == 'renderer' and (m or 0) > 5 for t, pid, m in ph[-1][1]), ph[-1]
+tg = ld['browser']['targets']; print('   процессы:', ph[-1][1][:4], '· цели:', tg[:5])
+assert sum(1 for t, u in tg if t == 'page') == 4, tg
 assert ld['pages']['PARI']['cpu_pct'] is not None and ld['browser'].get('processes'), ld
 br.close(); pw.stop()
 print('ВСЁ ОК')
