@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.04-160"
+VERSION = "2026.12.04-161"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -1308,6 +1308,8 @@ PAGE_FETCH_JS = """async (u) => { try { const r = await fetch(u, {credentials: '
 # данные программа берёт своими запросами. Сайты контор (их проверки и куки) и капча не трогаются.
 BLOCK_JUNK = True
 GC_EVERY = 300                     # -160: раз в 5 мин вкладки программы убирают мусор в памяти
+RENAV_EVERY = 1800                 # -161: раз в 30 мин облегчённая вкладка заходит на свою страницу заново
+RENAV_SITE_EVERY = 3600            # -161: страница-сайт (FotMob) — раз в час
 JUNK_FONT = r'\.(woff2?|ttf|otf|eot)(\?|#|$)'
 JUNK_MEDIA = r'\.(mp4|webm|m3u8|mp3|ogg|wav)(\?|#|$)'
 JUNK_AD = (r'^https?://[^/?#]*(doubleclick|googlesyndication|google-analytics|googletagmanager|googletagservices|'
@@ -5120,6 +5122,72 @@ class Collector:
         with STATE.lock:
             STATE.status['gc'] = {'ts': now_str(), 'pages': n}
 
+    def renav_step(self):
+        """-161 (отчёт 04.12 06:58: Chrome 2.2 → 3.0 ГБ за 4 ч, хотя память скриптов вкладок 1–25 МБ и уборка мусора идёт):
+        Playwright включает в каждой вкладке слежение за сетью (Network.enable), и браузер держит копии ответов,
+        которые получила страница, — до ~200 МБ на вкладку, уборка мусора их не трогает. Проверено в настоящем браузере
+        (ответ 4.8 МБ, 60 раз): без слежения вкладка 42 МБ, со слежением 250 МБ; заход на ту же страницу заново — 160 → 20 МБ.
+        Раз в 30 мин облегчённая вкладка (robots.txt) заходит на тот же адрес заново (куки и адрес те же); страница-сайт
+        (FotMob, где облегчить нельзя) — раз в час, и снова не рисуется. Винлайн не трогаем — заход оборвал бы его поток
+        (кадры websocket браузер не копит). Сколько памяти освободилось — status.renav (в отчёт)."""
+        now = time.time()
+        if self.browser is None or now - getattr(self, 'renav_ts', now - RENAV_EVERY + 600) < RENAV_EVERY:
+            if not hasattr(self, 'renav_ts'):
+                self.renav_ts = now - RENAV_EVERY + 600        # первый раз — через 10 мин после запуска
+            return
+        self.renav_ts = now
+        site_due = now - getattr(self, 'renav_site_ts', now) >= RENAV_SITE_EVERY
+        if not hasattr(self, 'renav_site_ts') or site_due:
+            self.renav_site_ts = now
+        pages = [('odds.ru', self.page)] + [(f.name, f.page) for f in self.feeds if not isinstance(f, WinlineFeed)]
+        pages += [('стат. ' + k, p) for k, p in self.ext.pages.items()]
+        try:
+            before = prog_memory()['chrome']['private']
+        except Exception:
+            before = None
+        res = {}
+        for name, pg in pages:
+            if pg is None:
+                continue
+            try:
+                url = pg.url or ''
+            except Exception:
+                continue
+            robots = url.endswith('/robots.txt')
+            if not robots and (not site_due or not name.startswith('стат. ') or 'captcha' in url
+                               or not url.startswith('http')):
+                continue
+            t0 = time.time()
+            try:
+                r = pg.goto(url, wait_until='domcontentloaded', timeout=30000)
+                if r is None or r.status >= 400:
+                    pg.goto(url, wait_until='domcontentloaded', timeout=30000)
+                if not robots:
+                    pg.wait_for_timeout(4000)
+                    hide_page(pg, name[6:])
+                res[name] = f'ок {time.time() - t0:.1f} с'
+            except Exception as e:
+                res[name] = 'ошибка: ' + str(e).splitlines()[0][:100]
+        for name, pg in pages:              # убрать мусор сразу, чтобы замер «после» был честным
+            cs = getattr(self, 'cdp', {}).get(id(pg))
+            if cs is not None:
+                try:
+                    cs.send('HeapProfiler.collectGarbage')
+                except Exception:
+                    pass
+        try:
+            after = prog_memory()['chrome']['private']
+        except Exception:
+            after = None
+        row = {'ts': now_str(), 'pages': res, 'chrome_before': before, 'chrome_after': after,
+               'freed_mb': (before - after) if before is not None and after is not None else None}
+        with STATE.lock:
+            old = STATE.status.get('renav') or {}
+            STATE.status['renav'] = dict(row, hist=((old.get('hist') or []) + [
+                [row['ts'], before, after, ', '.join(f'{k}: {v}' for k, v in res.items())[:300]]])[-48:])
+        if res:
+            log(f"вкладки зашли заново ({len(res)}): Chrome {before} → {after} МБ")
+
     def load_step(self):
         """-153: сколько ест каждая вкладка программы (раз в 10 мин) → status.load (в отчёт): память скриптов страницы (МБ),
         число элементов страницы и доля одного ядра процессора за прошедшие 10 мин; всё вместе — по процессам браузера."""
@@ -6855,6 +6923,10 @@ class Collector:
                         self.gc_step()                      # -160
                     except Exception as e:
                         log('уборка памяти вкладок: ' + str(e).splitlines()[0][:120])
+                    try:
+                        self.renav_step()                   # -161
+                    except Exception as e:
+                        log('заход вкладок заново: ' + str(e).splitlines()[0][:120])
                     try:
                         self.load_step()
                     except Exception as e:
