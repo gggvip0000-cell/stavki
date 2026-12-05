@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.05-162"
+VERSION = "2026.12.06-163"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -477,7 +477,23 @@ OLIMP_EXPR_AGE = 15      # цена ноги не старше 15 с
 # каждая с перевесом от 8%, как «ЭБ» (отчёт 28.11 00:19, ноги без повторов: PARI CLV +5.4% ±2.4 на 30 матчах, половины +1.3 / +8.5;
 # Винлайн +9.2% ±6.2 на 13, половины +2.5 / +13.5 — мало и неустойчиво). Только запись: не в окне, не в Telegram; графики — в чат.
 # Цена ноги — пока поток конторы жив (опрос ≤60 с назад): у PARI и Винлайна odds_ts — время последнего ИЗМЕНЕНИЯ цены, не свежесть.
-TEST_EXPR = (('ЭП', 2, 0.08, 'PARI'), ('ЭВ', 2, 0.08, 'Винлайн'))
+TEST_EXPR = (('ЭП', 2, 0.08, 'PARI'), ('ЭВ', 2, 0.08, 'Винлайн'),
+             ('ЭА0', 3, 0.05, 'Олимп'), ('ЭБ0', 2, 0.08, 'Олимп'))
+# -163 (владелец 05.12: «ни одного выигравшего экспресса с ничьей»; «да» на скрытые копии): ЭА0/ЭБ0 — те же экспрессы Олимпа,
+# но без ног «мало голов» (low_goal_leg): ничья (матч и 1-й тайм) и «Меньше» общего тотала голов (матч и 1-й тайм). Отчёт 05.12 23:31:
+# ноги-ничьи 29 — сыграло 4 при ожидании 9.5 ±2.5, купонов с ничьей 28 — 0 при 3.0; «Меньше» голов в ногах 59 — 19 при 30.4,
+# в одиночных 205 — 108 при 125.1; CLV у них плюсовой — не доказано (много разрезов). Видимые ЭА/ЭБ не меняются; сравнивать
+# копии с ними на купонах, собранных после запуска -163, через 1–2 недели. Только запись: не в окне, не в Telegram; графики — в чат.
+NO_LOW_EXPR = ('ЭА0', 'ЭБ0')
+
+
+def low_goal_leg(fam, outcome):
+    """-163: нога «мало голов» — ничья (1x2 матча или 1-го тайма) или «Меньше» общего тотала голов (матча или 1-го тайма)"""
+    if fam in ('1x2', 'h1_1x2'):
+        return outcome == 'Х'
+    if fam in ('total', 'h1_total'):
+        return outcome.startswith('Меньше')
+    return False
 
 
 def view_fits(v, now):
@@ -5741,10 +5757,11 @@ class Collector:
                 self.con.execute('UPDATE expr SET legs=? WHERE id=?', (json.dumps(legs, ensure_ascii=False), eid))
         self.con.commit()
 
-    def olimp_legs(self, now, bk='Олимп'):
+    def olimp_legs(self, now, bk='Олимп', no_low=False):
         """-130: ноги экспрессов Олимпа — цена с сайта не старше 15 с, кф до 4, линия без возврата, рынок рассчитывается
         по счёту (матч, 1-й тайм, угловые), до матча ≥10 мин; по одной лучшей (по перевесу) на матч.
-        -147: то же для PARI и Винлайна (bk) — вместо возраста цены поток конторы опрошен ≤60 с назад"""
+        -147: то же для PARI и Винлайна (bk) — вместо возраста цены поток конторы опрошен ≤60 с назад.
+        -163: no_low — без ног «мало голов» (low_goal_leg) ДО выбора лучшей на матч (вместо ничьей берётся другая нога матча)"""
         by = {}
         if bk != 'Олимп':
             lo = (STATE.status.get('feeds', {}).get(bk) or {}).get('last_ok')
@@ -5763,6 +5780,8 @@ class Collector:
                 continue
             if not v.get('start_ts') or v['start_ts'] < now + 600:
                 continue
+            if no_low and low_goal_leg(fam, v['outcome']):
+                continue
             ln = v.get('line') if v.get('line') is not None else (None if base == '1x2' else line_of(v['outcome']))
             leg = {'mid': v['match_id'], 'fam': fam, 'outcome': v['outcome'], 'line': ln, 'odds': v['odds'],
                    'fair': v.get('fair'), 'ev': round(v['ev'], 4), 'start_ts': v['start_ts'], 'title': v.get('match', ''),
@@ -5780,9 +5799,10 @@ class Collector:
             self.oexpr_ts = now
             lby = {}
             for kind, n, thr, bk in [(k, n, t, 'Олимп') for k, n, t in OLIMP_EXPR] + list(TEST_EXPR):
-                if bk not in lby:
-                    lby[bk] = self.olimp_legs(now, bk)
-                legs = lby[bk]
+                lk = (bk, kind in NO_LOW_EXPR)
+                if lk not in lby:
+                    lby[lk] = self.olimp_legs(now, bk, kind in NO_LOW_EXPR)
+                legs = lby[lk]
                 used = {m for (lg,) in self.con.execute('SELECT legs FROM expr WHERE kind=?', (kind,))
                         for m in (l['mid'] for l in json.loads(lg))}
                 pool = sorted([l for l in legs.values() if l['ev'] >= thr and l['mid'] not in used], key=lambda l: -l['ev'])
@@ -5795,7 +5815,7 @@ class Collector:
                     cur = self.con.execute('INSERT INTO expr (created, size, bookmaker, legs, odds, ev_prod, legs_now, kind)'
                                            ' VALUES (?,?,?,?,?,?,?,?)', (now, n, bk, json.dumps(pick, ensure_ascii=False),
                                                                         round(odds, 3), round(evp - 1, 4), len(legs), kind))
-                    for l in (pick if bk == 'Олимп' else ()):     # проверка цены через 60/90/120 с — только у Олимпа
+                    for l in (pick if bk == 'Олимп' and kind not in NO_LOW_EXPR else ()):   # проверка цены — только Олимп (не копии)
                         self.con.execute('INSERT INTO leg_check (kind, ref, match_id, fam, outcome, line, odds0, t0) VALUES'
                                          ' (?,?,?,?,?,?,?,?)', (kind, cur.lastrowid, l['mid'], l['fam'], l['outcome'],
                                                                 l['line'], l['odds'], now))
@@ -7048,6 +7068,8 @@ CHART_TITLES = {
     'X4': 'Экспресс 4 ноги · PARI и Олимп · «меньше» угловых команд',
     'X5': 'Экспресс 5 ног · PARI и Олимп · «меньше» угловых команд',
     'ЭП': 'Экспресс 2 ноги · PARI · перевес от 8%', 'ЭВ': 'Экспресс 2 ноги · Винлайн · перевес от 8%',
+    'ЭА0': 'Экспресс 3 ноги · Олимп · перевес от 5%, без ничьих и «меньше» голов',
+    'ЭБ0': 'Экспресс 2 ноги · Олимп · перевес от 8%, без ничьих и «меньше» голов',
     'X6': 'Экспресс 6 ног · PARI и Олимп · «меньше» угловых команд',
 }
 CHART_VISIBLE = ('У', 'ЭБ', 'ЭА')
@@ -7059,6 +7081,8 @@ def charts_data(con, stake_rub):
     descs.update({k: f'экспресс Олимпа из {n} ног, каждая с перевесом от {round(t * 100)}%, цена не старше 15 с'
                   for k, n, t in OLIMP_EXPR})
     descs.update({k: f'экспресс {bk} из {n} ног, каждая с перевесом от {round(t * 100)}% (испытание с 28.11)' for k, n, t, bk in TEST_EXPR})
+    descs.update({k: f'как «{k[:2]}» (Олимп, {n} ноги, перевес ноги от {round(t * 100)}%), но без ног «ничья» и «Меньше» тотала голов'
+                  f' (испытание с 06.12)' for k, n, t, _b in TEST_EXPR if k in NO_LOW_EXPR})
     descs.update({f'X{n}': f'экспресс из {n} ног «Меньше» инд. тоталов угловых, перевес ноги от 3% (замер с 22.11)' for n in (4, 5, 6)})
     descs.update({   # для окна — понятным языком, без служебных пометок
         'П': 'угловые при любом шансе + МАТЧ и 1-й тайм только на аутсайдера (шанс до 50%); перевес от 5%, кф до 4; ставка — как только появилась',
