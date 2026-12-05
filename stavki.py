@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.06-165"
+VERSION = "2026.12.06-166"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -3858,7 +3858,7 @@ function okMark(v){const p=[];
  return p.length?'<span class="bad2">⚠ '+p.join(' · ')+'</span>':'<span class="okm" title="кф с сайта конторы и цена Pinnacle свежие">✓</span>'}
 // -70 (владелец 22.11: «нажимаю на кнопку — не понимаю, запустилось обновление или нет»): сразу после нажатия — жёлтая
 // мигающая надпись с секундомером; пока программа перезапускается, надпись остаётся; после — 20 с зелёное «✓ Обновлено».
-let UPDT=0;try{UPDT=+localStorage.getItem('updt')||0}catch(e){}
+let NOOK={};let UPDT=0;try{UPDT=+localStorage.getItem('updt')||0}catch(e){}
 function startUpdate(v){UPDT=Date.now();try{localStorage.setItem('updt',UPDT);localStorage.setItem('updto',v)}catch(e){}
  showUpdating();post('/api/update')}
 function showUpdating(){const u=document.getElementById('upd');const sec=Math.round((Date.now()-UPDT)/1000);
@@ -3882,8 +3882,12 @@ async function tick(){
   // -151 (владелец 01.12: «убери со страницы всю техническую информацию… она мне не интересна»): сверху — только то, из-за
   // чего ставок нет и что можно сделать; обычная работа — пустая строка
   let st='';const pf=s.feeds&&s.feeds['Pinnacle'],of=s.feeds&&s.feeds['Олимп'],nowS=Date.now()/1000;
-  if(pf&&!(pf.last_ok&&nowS-pf.last_ok<300)&&(pf.error||pf.last_ok))st+='<span class="bad">⚠ Нет честной цены Pinnacle — проверьте, включён ли VPN</span> ';
-  if(of&&!(of.last_ok&&nowS-of.last_ok<600)&&(of.error||of.last_ok))st+='<span class="bad">⚠ Олимп сейчас не даёт цены — новых ставок во вкладках пока не будет</span>';
+  // -166 (владелец 06.12: «надпись сверху не появится уже»): источник, который с запуска ни разу не ответил и ошибки не написал,
+  // раньше не давал надписи совсем — теперь надпись через те же 5/10 мин, считая с первого такого показа окна (NOOK)
+  const silent=(f,k,lim)=>{if(f&&f.last_ok&&nowS-f.last_ok<lim){NOOK[k]=0;return false}
+   if(f&&(f.error||f.last_ok))return true;if(!NOOK[k])NOOK[k]=nowS;return nowS-NOOK[k]>=lim};
+  if(silent(pf,'p',300))st+='<span class="bad">⚠ Нет честной цены Pinnacle — проверьте, включён ли VPN</span> ';
+  if(silent(of,'o',600))st+='<span class="bad">⚠ Олимп сейчас не даёт цены — новых ставок во вкладках пока не будет</span>';
   document.getElementById('st').innerHTML=st;
   const thr=parseFloat(document.getElementById('thr').value||0)/100, mx=parseFloat(document.getElementById('mx').value||99);
   // -135 (владелец 26.11: «в этих списках… только те ставки, которые способ может взять»): ставки способа открытой вкладки
