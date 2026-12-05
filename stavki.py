@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.06-163"
+VERSION = "2026.12.06-164"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -1456,6 +1456,15 @@ def park_feed(obj, name):
     return obj.parked
 
 
+def bk_final_ok(s1, s2, comment, rh, ra):
+    """-164: «(1-1 0-0) ИТОГ» — ровно два тайма, их сумма = счёт лайва = итог odds.ru → это итог основного времени"""
+    m = re.match(r'\s*\((\d+)-(\d+) (\d+)-(\d+)\)\s*ИТОГ\s*$', comment or '')
+    if not m or None in (s1, s2, rh, ra):
+        return False
+    a, b, c, d = map(int, m.groups())
+    return a + c == s1 == rh and b + d == s2 == ra
+
+
 class ExtStats:
     """Sofascore, затем FotMob (разведка 21.11: оба открываются у владельца, запросы — изнутри страницы сайта):
     счёт основного времени (без доп. времени), первого тайма и угловые сыгранного матча."""
@@ -1478,6 +1487,7 @@ class ExtStats:
         try:
             p = browser.new_page(locale='ru-RU')
             lighten_page(p, key, css=True)          # -159: страница статистики не рисуется — стили не нужны
+            self.watch_api(p, key)                  # -164: какие запросы данных делает сам сайт
             p.goto(url, wait_until='domcontentloaded', timeout=60000)
             p.wait_for_timeout(4000)
             self.pages[key] = p
@@ -1496,7 +1506,52 @@ class ExtStats:
                 pass
             return None
 
+    def watch_api(self, p, key):
+        """-164 (отчёт 05.12 23:31: FotMob отдаёт программе итоги только первые часы после запуска; с 01.12 по 05.12 —
+        ни одного): запросы данных, которые делает САМ сайт (адрес, код ответа, имена заголовков запроса, начало ответа) —
+        первые 40 после открытия → site_api в отчёте. По ним видно, каким запросом сайт сейчас берёт матчи дня."""
+        if not hasattr(self, 'site_api'):
+            self.site_api = {}
+        rec = self.site_api[key] = []
+
+        def on_resp(r):
+            try:
+                if len(rec) >= 40 or '/api/' not in r.url or r.request.resource_type not in ('xhr', 'fetch'):
+                    return
+                try:
+                    head = r.text()[:300]
+                except Exception:
+                    head = ''
+                rec.append({'ts': now_str(), 'url': r.url[:300], 'status': r.status,
+                            'req_headers': sorted(k for k in (r.request.headers or {}) if not k.startswith(':'))[:30],
+                            'head': head})
+            except Exception:
+                pass
+        try:
+            p.on('response', on_resp)
+        except Exception:
+            pass
+
+    def note_http(self, key, url, status, text):
+        """-164: ответы сайтов статистики по видам запроса (адрес без чисел и параметров) → ext_http в отчёте; подряд
+        неудачи FotMob → страница открывается заново (fm_reopen)"""
+        ep = key + ' ' + re.sub(r'\d+', 'N', url.split('?')[0].split('.com', 1)[-1])
+        if not hasattr(self, 'http'):
+            self.http = {}
+        h = self.http.setdefault(ep, {'n': 0, 'codes': {}})
+        h['n'] += 1
+        ok = status == 200 and str(text).lstrip()[:1] in ('{', '[')
+        code = str(status) if ok or status != 200 else '200 не JSON'
+        h['codes'][code] = h['codes'].get(code, 0) + 1
+        if ok:
+            h['last_ok'] = now_str()
+        else:
+            h['last_bad'] = {'ts': now_str(), 'status': status, 'url': url[:200], 'head': str(text)[:300]}
+        return ok
+
     def get(self, key, url):
+        if key not in self.pages:                   # -164: страницы нет (не открылась) — без ошибки KeyError
+            return None
         try:
             r = self.pages[key].evaluate(PAGE_FETCH_JS, url)
         except Exception as e:
@@ -1506,6 +1561,9 @@ class ExtStats:
             except Exception:
                 pass
             return None
+        ok = self.note_http(key, url, r.get('s'), r.get('t') or '')
+        if key == 'fotmob' and key not in getattr(self, 'parked', set()):
+            self.fm_reopen(ok, r)
         if key in getattr(self, 'parked', set()) and r.get('s') in (0, 401, 403):
             # -153: с облегчённой вкладки запрос не прошёл — сайт откроется заново как раньше и больше не паркуется
             self.parked.discard(key)
@@ -1532,6 +1590,42 @@ class ExtStats:
         except ValueError:
             self.last_http = f"{url.split('?')[0][-60:]} → не JSON: {str(r.get('t'))[:80]}"
             return None
+
+    def fm_reopen(self, ok, r):
+        """-164: страница FotMob работает первые часы после открытия, потом его запросы данных перестают проходить
+        (отчёт 05.12 23:31: итоги FotMob 01.12–05.12 — ноль, после перезапусков — снова идут). 8 неудач подряд —
+        закрыть страницу и открыть заново, как при запуске (не чаще раза в 10 мин; сайт показал проверку «вы не робот» —
+        не трогать 30 мин, как Sofascore)"""
+        if ok:
+            self.fm_bad = 0
+            return
+        self.fm_bad = getattr(self, 'fm_bad', 0) + 1
+        if self.fm_bad < 8:
+            return
+        self.fm_bad = 0
+        now = time.time()
+        rs = getattr(self, 'fm_reopens', [])
+        if rs and now - rs[-1]['t'] < 600:
+            return
+        t = str(r.get('t') or '')
+        try:
+            body = self.pages['fotmob'].evaluate('() => (document.title || \'\') + \' \' + (document.body ? document.body.innerText.slice(0, 300) : \'\')')
+        except Exception:
+            body = ''
+        chal = bool(re.search(r'not a robot|verify you are human|just a moment|не робот|captcha', t + ' ' + body, re.I))
+        self.fm_reopens = (rs + [{'t': now, 'ts': now_str(), 'status': r.get('s'), 'head': t[:200], 'page': body[:200],
+                                  'challenge': chal}])[-20:]
+        try:
+            self.pages.pop('fotmob').close()
+        except Exception:
+            pass
+        self.fm_days = {}
+        if chal:
+            self.blocked = dict(getattr(self, 'blocked', {}), fotmob=now + 1800)
+            log('FotMob показал проверку «вы не робот» — 30 мин не спрашиваю')
+        else:
+            self.page_try['fotmob'] = 0            # открыть заново при следующем запросе
+            log(f"FotMob: 8 запросов подряд без данных (ответ {r.get('s')}) — открываю страницу заново")
 
     @staticmethod
     def pair(h, a, home_en, away_en):
@@ -5852,6 +5946,20 @@ class Collector:
                                  tuple(upd.values()) + (cid,))
         self.con.commit()
 
+    def fill_bk_final(self):
+        """-164 (владелец 06.12: «у большого количества матчей нет данных»; отчёт 05.12 23:31: 46 матчей с итогом odds.ru
+        ждали 6 ч, у 36 из них в лайве PARI уже «ИТОГ»): итог odds.ru может включать доп. время, поэтому без FotMob/Sofascore
+        основные рынки ждали 6 ч. Матч, где лайв конторы написал «(a-b c-d) ИТОГ» — ровно два тайма (без доп. времени) — и
+        этот счёт = итогу odds.ru, — итог основного времени известен: в bk_final (временная таблица этого прохода)."""
+        self.con.execute('CREATE TEMP TABLE IF NOT EXISTS bk_final (match_id INTEGER PRIMARY KEY)')
+        self.con.execute('DELETE FROM bk_final')
+        for mid, s1, s2, cm, rh, ra in self.con.execute(
+                "SELECT b.match_id, b.s1, b.s2, b.comment, r.home, r.away FROM bk_scores b JOIN results r ON r.match_id ="
+                " b.match_id WHERE b.part='ft' AND b.comment LIKE '%ИТОГ%' AND b.match_id IN"
+                " (SELECT match_id FROM paper2 WHERE status='open')").fetchall():
+            if bk_final_ok(s1, s2, cm, rh, ra):
+                self.con.execute('INSERT OR IGNORE INTO bk_final VALUES (?)', (mid,))
+
     def settle_paper(self):
         # -144 (владелец 27.11: Усти-над-Лабем — Кромержиж «отменён», Дордрехт — Витесс «перенесён» — а программа ждала счёт):
         # матч, отмеченный владельцем как несостоявшийся (кнопка в окне ставок, manual_scores part 'x'), — все его ставки
@@ -5868,6 +5976,7 @@ class Collector:
             sc = self.score_for(fam, mid, st)
             if sc:
                 self.con.execute('UPDATE paper2 SET res_h=?, res_a=? WHERE id=?', (sc[0], sc[1], pid))
+        self.fill_bk_final()
         rows = self.con.execute("SELECT p.id, COALESCE(p.fam, p.event), p.outcome, p.line, p.odds, p.match_id, p.start_ts,"
                                 " COALESCE(x.ft1, ms.h, r.home), COALESCE(x.ft2, ms.a, r.away) FROM paper2 p"
                                 " LEFT JOIN results r ON r.match_id = p.match_id"
@@ -5876,7 +5985,9 @@ class Collector:
                                 " LEFT JOIN manual_scores ms ON ms.match_id = p.match_id AND ms.part = 'ft'"
                                 " WHERE p.status='open' AND COALESCE(p.fam, p.event) NOT LIKE 'h1!_%' ESCAPE '!'"
                                 " AND COALESCE(p.fam, p.event) NOT LIKE 'c!_%' ESCAPE '!'"
-                                " AND (x.ft1 IS NOT NULL OR ms.h IS NOT NULL OR (r.home IS NOT NULL AND p.start_ts < ?))",
+                                " AND (x.ft1 IS NOT NULL OR ms.h IS NOT NULL OR (r.home IS NOT NULL AND p.start_ts < ?)"
+                                # -164: итог odds.ru подтверждён лайвом конторы (bk_final) — не ждать 6 ч
+                                " OR (r.home IS NOT NULL AND p.match_id IN (SELECT match_id FROM bk_final)))",
                                 (time.time() - 6 * 3600,)).fetchall()
         for pid, fam, outcome, line, odds, mid, start_ts in self.con.execute(
                 "SELECT id, fam, outcome, line, odds, match_id, start_ts FROM paper2 WHERE status='open'"
@@ -6330,7 +6441,10 @@ class Collector:
             "SELECT p.match_id, p.start_ts, m.home_en, m.away_en, p.league FROM paper2 p JOIN matches m ON m.match_id = p.match_id"
             " LEFT JOIN ext_scores x ON x.match_id = p.match_id WHERE p.status='open' AND p.start_ts < ?"
             " AND m.home_en IS NOT NULL AND (x.match_id IS NULL OR (x.done=0 AND x.tries < 40 AND x.last_try < ?))"
-            " ORDER BY p.start_ts LIMIT 1", (now - 105 * 60, now - 300)).fetchone()
+            # -164 (отчёт 05.12 23:31: из 121 матча без итога у ~75, начавшихся с 18:00, не было НИ ОДНОЙ попытки): брались
+            # самые старые матчи, а ненайденные повторяются до 40 раз — новые не доходили до очереди. Теперь сначала
+            # непроверенные, потом с меньшим числом попыток (по кругу)
+            " ORDER BY COALESCE(x.tries, 0), p.start_ts LIMIT 1", (now - 105 * 60, now - 300)).fetchone()
         if not row:
             return
         mid, start_ts, home_en, away_en, lg = row
@@ -8601,7 +8715,11 @@ def build_report(con):
            'bet_matches': rows('SELECT * FROM matches WHERE match_id IN (SELECT match_id FROM paper2)'),
            'sofa_log': getattr(getattr(COLLECTOR, 'ext', None), 'sofa_log', []),
            'ext_checks': getattr(COLLECTOR, 'ext_checks', []),
-           'fm_miss': getattr(getattr(COLLECTOR, 'ext', None), 'fm_miss', [])}
+           'fm_miss': getattr(getattr(COLLECTOR, 'ext', None), 'fm_miss', []),
+           # -164: ответы FotMob/Sofascore по видам запроса, свои запросы сайта, переоткрытия страницы FotMob
+           'ext_http': getattr(getattr(COLLECTOR, 'ext', None), 'http', {}),
+           'site_api': getattr(getattr(COLLECTOR, 'ext', None), 'site_api', {}),
+           'fm_reopens': getattr(getattr(COLLECTOR, 'ext', None), 'fm_reopens', [])}
     report_prog(45, 'разведка и источники счёта')
     rep['oddsru_rejected'] = dict(list(getattr(COLLECTOR, 'rejected', {}).items())[-30:])
     rep['sports_recon'] = getattr(COLLECTOR, 'recon_data', None)
