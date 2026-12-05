@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.06-164"
+VERSION = "2026.12.06-165"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -1456,6 +1456,12 @@ def park_feed(obj, name):
     return obj.parked
 
 
+# -165 (отчёт 06.12 00:33): FotMob отказывает программе 401, потому что его сайт подписывает свои запросы (заголовок x-mas),
+# а запросы программы идут без подписи — переоткрытие страницы (-164) этого не лечит, а каждое открытие держит цикл
+# программы до минуты (прямые цены всех контор на это время «устаревают»). Выключено; учёт ответов (ext_http) остаётся.
+FM_REOPEN = False
+
+
 def bk_final_ok(s1, s2, comment, rh, ra):
     """-164: «(1-1 0-0) ИТОГ» — ровно два тайма, их сумма = счёт лайва = итог odds.ru → это итог основного времени"""
     m = re.match(r'\s*\((\d+)-(\d+) (\d+)-(\d+)\)\s*ИТОГ\s*$', comment or '')
@@ -1562,7 +1568,7 @@ class ExtStats:
                 pass
             return None
         ok = self.note_http(key, url, r.get('s'), r.get('t') or '')
-        if key == 'fotmob' and key not in getattr(self, 'parked', set()):
+        if FM_REOPEN and key == 'fotmob' and key not in getattr(self, 'parked', set()):
             self.fm_reopen(ok, r)
         if key in getattr(self, 'parked', set()) and r.get('s') in (0, 401, 403):
             # -153: с облегчённой вкладки запрос не прошёл — сайт откроется заново как раньше и больше не паркуется
