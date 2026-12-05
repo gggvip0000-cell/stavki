@@ -58,6 +58,7 @@ print('спрошен:', asked)
 assert asked and asked[0] == 'h%d' % NEW, asked
 # 4) ExtStats: нет страницы → None; учёт ответов; 8 неудач → переоткрытие
 x = S.ExtStats()
+S.FM_REOPEN = True                       # -165: в программе выключено, здесь проверяется само переоткрытие
 assert x.get('fotmob', 'https://www.fotmob.com/api/data/matches?date=20261205') is None
 class P:
     def __init__(s, resp, body=''): s.resp, s.body, s.closed = resp, body, False
@@ -80,4 +81,10 @@ x.fm_reopens[-1]['t'] -= 700
 for i in range(8):
     x.get('fotmob', 'https://www.fotmob.com/api/data/matchDetails?matchId=%d' % i)
 assert p3.closed and x.fm_reopens[-1]['challenge'] and x.blocked['fotmob'] > time.time() + 1700
+# -165: выключено — 8 неудач страницу не закрывают
+S.FM_REOPEN = False
+p4 = P({'s': 401, 't': ''}); x.pages['fotmob'] = p4; x.blocked = {}
+for i in range(10):
+    x.get('fotmob', 'https://www.fotmob.com/api/data/matches?date=%d' % i)
+assert not p4.closed and 'fotmob' in x.pages
 print('ВСЁ ОК')
