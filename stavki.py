@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.06-168"
+VERSION = "2026.12.06-169"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -1479,6 +1479,12 @@ def bk_final_ok(s1, s2, comment, rh, ra):
     return a + c == s1 == rh and b + d == s2 == ra
 
 
+EXT_FAIL_CODES = (0, 401, 403, 429)    # -169: сайт не пускает / не ответил (404 — ответил: такого нет)
+EXT_FAIL_STREAK = 5
+EXT_PAUSE_SEC = 600
+SOFA_LINK_BUDGET = 20                   # -169: поиск ссылок занимает круг не дольше ~20 с за проход
+
+
 class ExtStats:
     """Sofascore, затем FotMob (разведка 21.11: оба открываются у владельца, запросы — изнутри страницы сайта):
     счёт основного времени (без доп. времени), первого тайма и угловые сыгранного матча."""
@@ -1487,6 +1493,7 @@ class ExtStats:
         self.pages = {}
         self.page_try = {}
         self.fm_days = {}           # дата -> (когда получено, матчи FotMob)
+        self.fail_streak, self.pause_until, self.pauses = {}, {}, {}      # -169
         self.last_error = ''
 
     def page(self, browser, key, url):
@@ -1566,6 +1573,11 @@ class ExtStats:
     def get(self, key, url):
         if key not in self.pages:                   # -164: страницы нет (не открылась) — без ошибки KeyError
             return None
+        # -169 (отчёт 06.12 08:11: круг стоял >5 мин в sofa_link_step → fm_list): FotMob отказывает программе на каждый
+        # запрос (401/403), а неудачный день не запоминается — каждый ненайденный матч (до 300) снова спрашивал 3 дня, сотни
+        # запросов за проход. Теперь EXT_FAIL_STREAK отказов подряд — сайт не спрашивается EXT_PAUSE_SEC, потом одна проба.
+        if time.time() < self.pause_until.get(key, 0):
+            return None
         try:
             r = self.pages[key].evaluate(PAGE_FETCH_JS, url)
         except Exception as e:
@@ -1576,6 +1588,15 @@ class ExtStats:
                 pass
             return None
         ok = self.note_http(key, url, r.get('s'), r.get('t') or '')
+        if r.get('s') in EXT_FAIL_CODES or (isinstance(r.get('s'), int) and r.get('s') >= 500):
+            self.fail_streak[key] = self.fail_streak.get(key, 0) + 1
+            if self.fail_streak[key] >= EXT_FAIL_STREAK:
+                self.pause_until[key] = time.time() + EXT_PAUSE_SEC
+                self.pauses[key] = self.pauses.get(key, 0) + 1
+                self.http.setdefault(key + ' пауза', {})['last'] = {
+                    'ts': now_str(), 'streak': self.fail_streak[key], 'status': r.get('s'), 'n': self.pauses[key]}
+        else:
+            self.fail_streak[key] = 0
         if FM_REOPEN and key == 'fotmob' and key not in getattr(self, 'parked', set()):
             self.fm_reopen(ok, r)
         if key in getattr(self, 'parked', set()) and r.get('s') in (0, 401, 403):
@@ -6430,6 +6451,8 @@ class Collector:
         fm_ok = ext.page(self.browser, 'fotmob', 'https://www.fotmob.com/') is not None
         miss = []
         for mid, st, he, ae in rows:
+            if time.time() - now > SOFA_LINK_BUDGET:      # -169: остальные — в следующий проход
+                break
             m = ext.find_fotmob(he, ae, st)[0] if fm_ok else None
             if m and m.get('id'):
                 self.save_link(mid, f"https://www.fotmob.com/match/{m['id']}", now)
