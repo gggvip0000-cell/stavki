@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.06-167"
+VERSION = "2026.12.06-168"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -872,9 +872,11 @@ class PinnacleFeed:
             # -116: как сам сайт — запросом изнутри страницы (её адрес, её куки)
             hd = {k: v for k, v in self.headers.items() if k.lower() in ('x-api-key', 'x-device-uuid', 'accept')}
             try:
-                rr = self.page.evaluate("""async ([u, h]) => { try { const r = await fetch(u, {headers: h});
-                    return {s: r.status, t: await r.text()} } catch (e) { return {s: 0, t: String(e)} } }""",
-                                        [PIN_API + path, hd]) or {}
+                rr = self.page.evaluate("""async ([u, h, ms]) => { const c = new AbortController(); const tm = setTimeout(() => c.abort(), ms);
+                    try { const r = await fetch(u, {headers: h, signal: c.signal});
+                    return {s: r.status, t: await r.text()} } catch (e) { return {s: 0, t: c.signal.aborted ? 'нет ответа за ' + ms / 1000 + ' с' : String(e)} }
+                    finally { clearTimeout(tm) } }""",
+                                        [PIN_API + path, hd, FETCH_TIMEOUT_MS]) or {}
             except Exception as e:
                 rr = {'s': 0, 't': str(e)[:100]}
             self.diag['last_page_fetch'] = {'s': rr.get('s'), 'path': path[:60], 't': str(rr.get('t'))[:200],
@@ -1314,8 +1316,14 @@ class DirectFeed:
 
 
 SOFA_API = 'https://www.sofascore.com/api/v1'
-PAGE_FETCH_JS = """async (u) => { try { const r = await fetch(u, {credentials: 'include'});
-    return {s: r.status, t: await r.text()} } catch (e) { return {s: 0, t: String(e)} } }"""
+# -168 (отчёт 06.12 07:48: круг программы дважды стоял >5 мин, оба раза — в ожидании браузера, пока у владельца подвисала связь):
+# у запроса изнутри страницы нет своего предела времени — подвисшее соединение держало всю программу. Теперь каждый такой
+# запрос обрывается через FETCH_TIMEOUT_MS (и ожидание ответа, и чтение тела) и возвращается как неудачный.
+FETCH_TIMEOUT_MS = 40000
+PAGE_FETCH_JS = """async (u) => { const c = new AbortController(); const tm = setTimeout(() => c.abort(), %d);
+    try { const r = await fetch(u, {credentials: 'include', signal: c.signal});
+    return {s: r.status, t: await r.text()} } catch (e) { return {s: 0, t: c.signal.aborted ? 'нет ответа за %d с' : String(e)} }
+    finally { clearTimeout(tm) } }""" % (FETCH_TIMEOUT_MS, FETCH_TIMEOUT_MS // 1000)
 
 
 # -159 (шаг 2 облегчения): не грузить на сайтах шрифты, видео/звук, рекламу и счётчики. Отсекается по образцу адреса:
@@ -4971,16 +4979,20 @@ MARKET_NAMES = {'match_winner': '1Х2', 'total_points': 'Тотал', 'asian_han
 BUSY_STATUSES = (429, 502, 503, 504, -1)
 
 FETCH_MANY_JS = """async (urls) => Promise.all(urls.map(async (url) => { const t0 = performance.now();
- try { const r = await fetch(url, {credentials: 'include', cache: 'no-store'});
+ const c = new AbortController(); const tm = setTimeout(() => c.abort(), %d);
+ try { const r = await fetch(url, {credentials: 'include', cache: 'no-store', signal: c.signal});
  return {status: r.status, text: await r.text(), ms: performance.now() - t0}; }
- catch (e) { return {status: -1, text: String(e), ms: performance.now() - t0}; } }))"""
+ catch (e) { return {status: -1, text: c.signal.aborted ? 'нет ответа за %d с' : String(e), ms: performance.now() - t0}; }
+ finally { clearTimeout(tm); } }))""" % (FETCH_TIMEOUT_MS, FETCH_TIMEOUT_MS // 1000)
 
 RAZVEDKA_SITES = [('fonbet', 'Фонбет', 'https://fon.bet/'),
                   ('pari', 'PARI', 'https://pari.ru/'),
                   ('winline', 'Винлайн', 'https://winline.ru/')]
 
-FETCH_JS = """async (url) => { try { const r = await fetch(url, {credentials: 'include', cache: 'no-store'});
- return {status: r.status, text: await r.text()}; } catch (e) { return {status: -1, text: String(e)}; } }"""
+FETCH_JS = """async (url) => { const c = new AbortController(); const tm = setTimeout(() => c.abort(), %d);
+ try { const r = await fetch(url, {credentials: 'include', cache: 'no-store', signal: c.signal});
+ return {status: r.status, text: await r.text()}; } catch (e) { return {status: -1, text: c.signal.aborted ? 'нет ответа за %d с' : String(e)}; }
+ finally { clearTimeout(tm); } }""" % (FETCH_TIMEOUT_MS, FETCH_TIMEOUT_MS // 1000)
 
 
 def log(msg):
@@ -9440,9 +9452,20 @@ HANG_DUMP_SEC = 300       # -167: круг программы стоит 5 ми�
 HANG_RESTART_SEC = 720    # 12 мин — перезапуск через Stavki.bat (код 3), как при обновлении
 
 
+MAIN_GLET = None         # -168: «зелёная нить» круга программы (Playwright работает в ней же)
+
+
 def all_stacks():
     names = {t.ident: t.name for t in threading.enumerate()}
     out = []
+    # -168: пока круг ждёт браузер, у главного потока виден только разборщик Playwright (asyncio _poll), а не то место
+    # программы, откуда браузер позвали (отчёт 06.12 07:48). Оно лежит в приостановленной зелёной нити — gr_frame.
+    try:
+        fr = MAIN_GLET.gr_frame if MAIN_GLET is not None else None
+        if fr is not None:
+            out.append('--- круг программы (где ждёт браузер)\n' + ''.join(traceback.format_stack(fr)))
+    except Exception as e:
+        out.append(f'--- круг программы: не прочитать ({e})')
     for tid, fr in sys._current_frames().items():
         out.append(f'--- поток {names.get(tid, tid)}\n' + ''.join(traceback.format_stack(fr)))
     return '\n'.join(out)
@@ -9540,6 +9563,12 @@ def main():
     threading.Thread(target=stats_loop, daemon=True).start()
     threading.Thread(target=PySampler().run, daemon=True, name='замер').start()      # -156
     STATE.loop_beat = time.time()
+    global MAIN_GLET
+    try:
+        import greenlet                       # -168: есть вместе с Playwright
+        MAIN_GLET = greenlet.getcurrent()
+    except Exception:
+        MAIN_GLET = None
     threading.Thread(target=HangGuard().run, daemon=True, name='сторож').start()     # -167
     global COLLECTOR
     COLLECTOR = Collector(cfg, con)
