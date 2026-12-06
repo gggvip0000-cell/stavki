@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.06-166"
+VERSION = "2026.12.06-167"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -3888,6 +3888,7 @@ async function tick(){
    if(f&&(f.error||f.last_ok))return true;if(!NOOK[k])NOOK[k]=nowS;return nowS-NOOK[k]>=lim};
   if(silent(pf,'p',300))st+='<span class="bad">⚠ Нет честной цены Pinnacle — проверьте, включён ли VPN</span> ';
   if(silent(of,'o',600))st+='<span class="bad">⚠ Олимп сейчас не даёт цены — новых ставок во вкладках пока не будет</span>';
+  if((s.loop_stand||0)>=300)st='<span class="bad">⚠ Программа зависла '+Math.round(s.loop_stand/60)+' мин — через 12 мин перезапустится сама</span>';
   document.getElementById('st').innerHTML=st;
   const thr=parseFloat(document.getElementById('thr').value||0)/100, mx=parseFloat(document.getElementById('mx').value||99);
   // -135 (владелец 26.11: «в этих списках… только те ставки, которые способ может взять»): ставки способа открытой вкладки
@@ -6938,6 +6939,7 @@ class Collector:
         fails = 0
         t_cycle, n_cycle = time.time(), 0
         while True:
+            STATE.loop_beat = time.time()                    # -167: сторож зависания (HangGuard) смотрит на это время
             if STATE.restart_requested:
                 # -91 (владелец 22.11: «после обновления то, что уже было найдено, не обнулялось… если обновляю визуал»):
                 # поменялось только окно — подменяем без перезапуска, цены и контора остаются как были
@@ -6965,6 +6967,7 @@ class Collector:
             if STATE.razvedka_requested:
                 STATE.razvedka_requested = False
                 try:
+                    STATE.loop_beat = time.time() + 3600      # -167: разведка контор долгая — сторож её не считает зависанием
                     self.run_razvedka()
                 except Exception as e:
                     add_error('разведка: ' + str(e).splitlines()[0][:150])
@@ -8694,6 +8697,14 @@ def report_prog(pct, stage):
     REPORT_PROG.update(pct=pct, stage=stage, ts=time.time())
 
 
+def file_tail(name, n=40000):
+    try:
+        b = (HERE / name).read_bytes()
+        return b[-n:].decode('utf-8', 'replace')
+    except Exception:
+        return ''
+
+
 def build_report(con):
     """«Отчёт для разработки» (владелец 21.11): всё, что программа считает для себя, — одним файлом .zip с report.json.
     Владелец присылает его в чат, разработка смотрит, держится ли перевес вживую."""
@@ -8729,7 +8740,8 @@ def build_report(con):
            # -164: ответы FotMob/Sofascore по видам запроса, свои запросы сайта, переоткрытия страницы FotMob
            'ext_http': getattr(getattr(COLLECTOR, 'ext', None), 'http', {}),
            'site_api': getattr(getattr(COLLECTOR, 'ext', None), 'site_api', {}),
-           'fm_reopens': getattr(getattr(COLLECTOR, 'ext', None), 'fm_reopens', [])}
+           'fm_reopens': getattr(getattr(COLLECTOR, 'ext', None), 'fm_reopens', []),
+           'hang_log': file_tail('hang.txt'), 'crash_log': file_tail('crash.txt'), 'log_tail': file_tail('log.txt', 30000)}
     report_prog(45, 'разведка и источники счёта')
     rep['oddsru_rejected'] = dict(list(getattr(COLLECTOR, 'rejected', {}).items())[-30:])
     rep['sports_recon'] = getattr(COLLECTOR, 'recon_data', None)
@@ -9424,6 +9436,67 @@ class PySampler:
                 time.sleep(5)
 
 
+HANG_DUMP_SEC = 300       # -167: круг программы стоит 5 мин — записать, где стоят все потоки (hang.txt)
+HANG_RESTART_SEC = 720    # 12 мин — перезапуск через Stavki.bat (код 3), как при обновлении
+
+
+def all_stacks():
+    names = {t.ident: t.name for t in threading.enumerate()}
+    out = []
+    for tid, fr in sys._current_frames().items():
+        out.append(f'--- поток {names.get(tid, tid)}\n' + ''.join(traceback.format_stack(fr)))
+    return '\n'.join(out)
+
+
+def file_log(name, text):
+    """-167: запись прямо в файл, без print — если чёрное окно не принимает вывод, print может стоять"""
+    try:
+        with open(HERE / name, 'a', encoding='utf-8') as f:
+            f.write(f'===== {now_str()} {text}\n')
+    except Exception:
+        pass
+
+
+def hang_restart(reason):
+    file_log('log.txt', 'программа перезапускается сама: ' + reason)
+    try:
+        (HERE / 'restarting.flag').write_text(VERSION, encoding='utf-8')     # окно уже открыто — само переподключится
+    except Exception:
+        pass
+    os._exit(RESTART_EXIT_CODE)
+
+
+class HangGuard:
+    """-167 (06.12: у владельца круг программы стоял 9+ мин — обновление не ставилось; ночью программа закрылась без
+    объяснения): круг стоит 5 мин — стеки всех потоков в hang.txt; 12 мин — перезапуск через Stavki.bat. Сон ноутбука
+    (сторож сам не просыпался дольше минуты) — не зависание: отсчёт заново."""
+    STEP = 10
+
+    def run(self):
+        last, dumped = time.time(), False
+        while True:
+            time.sleep(self.STEP)
+            now = time.time()
+            if now - last > 60:
+                STATE.loop_beat = now
+                dumped = False
+            last = now
+            beat = getattr(STATE, 'loop_beat', None)
+            if beat is None:
+                continue
+            stand = now - beat
+            with STATE.lock:
+                STATE.status['loop_stand'] = round(max(0, stand))
+            if stand < HANG_DUMP_SEC:
+                dumped = False
+                continue
+            if not dumped:
+                dumped = True
+                file_log('hang.txt', f'круг программы стоит {round(stand)} с — где стоят потоки:\n' + all_stacks())
+            if stand >= HANG_RESTART_SEC:
+                hang_restart(f'круг стоял {round(stand / 60)} мин (стеки — hang.txt)')
+
+
 def main():
     global MY_BOOKMAKERS, STATS_DB, STATS_STAKE
     cfg = load_config()
@@ -9466,16 +9539,36 @@ def main():
     threading.Thread(target=update_checker, daemon=True).start()
     threading.Thread(target=stats_loop, daemon=True).start()
     threading.Thread(target=PySampler().run, daemon=True, name='замер').start()      # -156
+    STATE.loop_beat = time.time()
+    threading.Thread(target=HangGuard().run, daemon=True, name='сторож').start()     # -167
     global COLLECTOR
     COLLECTOR = Collector(cfg, con)
     COLLECTOR.run()
 
 
 if __name__ == '__main__':
+    # -167 (06.12 ночью программа закрылась без единой строки о причине): падение внутри Python/браузера пишется в crash.txt,
+    # ошибка в потоке — в log.txt; Ctrl+C и неожиданная ошибка после 3 мин работы — перезапуск через Stavki.bat
+    T_START = time.time()
+    try:
+        import faulthandler
+        CRASH_F = open(HERE / 'crash.txt', 'a', encoding='utf-8')
+        CRASH_F.write(f'===== {now_str()} запуск {VERSION}\n')
+        CRASH_F.flush()
+        faulthandler.enable(file=CRASH_F, all_threads=True)
+    except Exception:
+        pass
+    threading.excepthook = lambda a: file_log('log.txt', f'ошибка в потоке {getattr(a.thread, "name", "?")}:\n'
+                                              + ''.join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
     try:
         main()
     except KeyboardInterrupt:
-        pass
+        file_log('log.txt', 'программа получила Ctrl+C (KeyboardInterrupt); где стояли потоки:\n' + all_stacks())
+        hang_restart('Ctrl+C')
+    except SystemExit:
+        raise
     except Exception:
         log('Программа остановилась:\n' + traceback.format_exc())
+        if time.time() - T_START > 180:
+            hang_restart('ошибка: ' + traceback.format_exc().strip().splitlines()[-1][:200])
         input('Нажмите Enter, чтобы закрыть окно')
