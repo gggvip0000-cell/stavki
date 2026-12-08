@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.08-172"
+VERSION = "2026.12.08-173"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -399,6 +399,9 @@ def chance_rel(odds, fair, p_win=None, p_push=0.0):
 # последнего опроса Pinnacle (pin_lag > 0), CLV по матчам −0.3%, иначе +3.5%; Олимп: CLV +4.4% при цене Pinnacle ≤10 с, +1.3% при
 # >60 с. Видимые способы не меняются (на ходу не меняем) — рядом скрытые копии с этим условием, сравнить через 1–2 недели.
 PIN_FRESH_SEC = 30
+
+
+BK_CORNER_TOL = 120        # -173: угловые лайва — не раньше чем за 2 мин до последнего показа счёта матча
 
 
 def pin_fresh_ok(v):
@@ -6111,6 +6114,12 @@ class Collector:
                 self.con.execute('INSERT OR IGNORE INTO bk_final VALUES (?)', (mid,))
 
     def settle_paper(self):
+        if not getattr(self, 'corner_fixed', False):     # -173: один раз после запуска
+            self.corner_fixed = True
+            try:
+                self.corner_refix()
+            except Exception as e:
+                log('пересчёт угловых по застывшему лайву: ' + str(e).splitlines()[0][:150])
         # -144 (владелец 27.11: Усти-над-Лабем — Кромержиж «отменён», Дордрехт — Витесс «перенесён» — а программа ждала счёт):
         # матч, отмеченный владельцем как несостоявшийся (кнопка в окне ставок, manual_scores part 'x'), — все его ставки
         # «возврат» (0 ₽), как у конторы при несостоявшемся матче
@@ -6746,10 +6755,42 @@ class Collector:
         d = {'hthg': None, 'htag': None, 'hc': None, 'ac': None}
         if 'h1' in sc and (not res or (sc['h1'][0] <= res[0] and sc['h1'][1] <= res[1])):
             d['hthg'], d['htag'] = sc['h1'][:2]
+        # -173 (диагностика 08.12): угловые лайва застывали раньше конца матча — подсобытие «угловые» пропадало из потока
+        # около 88-й минуты, а счёт матча шёл дальше (42 матча расходятся с FotMob, у 39 у конторы меньше; «Меньше» выигрывали
+        # чаще, чем на деле). Угловые засчитываются, только если их видели не раньше чем за BK_CORNER_TOL до последнего
+        # показа счёта матча.
         if res and 'c' in sc and 'ft' in sc and tuple(sc['ft'][:2]) == tuple(res) \
-                and sc['c'][2] >= start_ts + 105 * 60:
+                and sc['c'][2] >= start_ts + 105 * 60 and sc['c'][2] >= sc['ft'][2] - BK_CORNER_TOL:
             d['hc'], d['ac'] = sc['c'][:2]
         return d
+
+    def corner_refix(self):
+        """-173: один раз — ставки на угловые, рассчитанные по застывшему счёту лайва: если теперь другой источник
+        (football-data, FotMob/Sofascore, ручной ввод) даёт другой счёт угловых — матч открыть заново (reopen_match),
+        его пересчитают settle_paper и expr_step. Без другого источника — как было (в журнал — сколько таких)."""
+        self.con.execute('CREATE TABLE IF NOT EXISTS fixes (name TEXT PRIMARY KEY, ts REAL)')
+        if self.con.execute("SELECT 1 FROM fixes WHERE name='corner173'").fetchone():
+            return 0
+        n = left = 0
+        for mid, st, h, a in self.con.execute(
+                "SELECT match_id, MIN(start_ts), MAX(res_h), MAX(res_a) FROM paper2 WHERE COALESCE(fam, event) LIKE 'c!_%'"
+                " ESCAPE '!' AND status IN ('выигрыш','проигрыш','возврат') AND COALESCE(early, 0) = 0 AND void IS NULL"
+                " AND res_h IS NOT NULL GROUP BY match_id").fetchall():
+            sc = {p: (x, y, ts) for p, x, y, ts in
+                  self.con.execute('SELECT part, s1, s2, ts FROM bk_scores WHERE match_id=?', (mid,))}
+            if not ('c' in sc and 'ft' in sc and sc['c'][2] < sc['ft'][2] - BK_CORNER_TOL):
+                continue                                  # счёт угловых лайва не застывал
+            new = self.score_for('c_total', mid, st)
+            if new and tuple(new) != (h, a):
+                self.reopen_match(mid)
+                n += 1
+            elif not new:
+                left += 1
+        self.con.execute("INSERT OR REPLACE INTO fixes VALUES ('corner173', ?)", (time.time(),))
+        self.con.commit()
+        if n or left:
+            log(f'угловые по застывшему лайву: пересчитываются {n} матчей, без другого источника {left}')
+        return n
 
     def direct_values_for(self, f):
         now = time.time()
