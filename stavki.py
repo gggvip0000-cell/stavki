@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.06-169"
+VERSION = "2026.12.08-175"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -311,6 +311,8 @@ def team_marks(t):
 
 
 def team_sim(a, b):
+    # -170: убрать «аль» из сравнения пробовали — на отчёте 08.12 из 16 потерянных пар 14 настоящих («Аль-Айн Абу-Даби» =
+    # «Аль-Айн»). Склейку чужого матча закрывает «один матч — одно событие» (DirectFeed.claim_match).
     a, b = norm_team(a), norm_team(b)
     if not a or not b:
         return 0.0
@@ -393,6 +395,37 @@ def chance_rel(odds, fair, p_win=None, p_push=0.0):
 
 
 # способы отбора на бумаге — записаны заранее и на ходу не меняются (решение владельца 21.11)
+# -172 (диагностика 08.12, ошибка 3): цена Pinnacle старше цены конторы — ложный перевес. PARI: если контора сменила цену после
+# последнего опроса Pinnacle (pin_lag > 0), CLV по матчам −0.3%, иначе +3.5%; Олимп: CLV +4.4% при цене Pinnacle ≤10 с, +1.3% при
+# >60 с. Видимые способы не меняются (на ходу не меняем) — рядом скрытые копии с этим условием, сравнить через 1–2 недели.
+PIN_FRESH_SEC = 30
+
+
+BK_CORNER_TOL = 120        # -173: угловые лайва — не раньше чем за 2 мин до последнего показа счёта матча
+# -175: у Олимпа odds_ts — время снятия цены опросом, у Винлайна — время запуска потока (поток шлёт цену сам): для них
+# «Pinnacle после изменения цены конторы» не проверить, свежесть — только по возрасту цены Pinnacle, pin_lag не пишется у Винлайна
+AGE_ONLY_BK = ('Олимп', 'Винлайн')
+
+
+def pin_fresh_ok(v):
+    """цена Pinnacle не старше PIN_FRESH_SEC и (кроме Олимпа) снята после последнего изменения цены конторы. У Олимпа odds_ts —
+    когда цена снята опросом (не изменение), поэтому для него — только возраст цены Pinnacle"""
+    pa = v.get('pin_age')
+    if pa is None or pa > PIN_FRESH_SEC:
+        return False
+    return v['bookmaker'] in AGE_ONLY_BK or (v.get('pin_lag') is not None and v['pin_lag'] <= 0)
+
+
+def u_cond(v):
+    return (v['bookmaker'] == 'Олимп' and v['odds'] <= 4.0 and v.get('odds_age') is not None and v['odds_age'] <= 15
+            and half_line(v) and v['ev'] >= max(0.05, 0.15 * (1 - v['chance']) + 0.04))
+
+
+def f_cond(v):
+    return (v['bookmaker'] in ('PARI', 'Винлайн') and v['odds'] <= 4.0 and half_line(v)
+            and v['ev'] >= max(0.05, 0.15 * (1 - v['chance']) + 0.04))
+
+
 STRATEGIES = [
     ('Б', 'перевес от 5%, кф до 4, лучший по надёжности (основной)',
      lambda v: v['ev'] >= 0.05 and v['odds'] <= 4.0, 'rel'),
@@ -460,6 +493,12 @@ STRATEGIES = [
     ('Ф', 'PARI и Винлайн, одиночные с налоговым порогом (как «У», без требования свежести Олимпа) — проверка',
      lambda v: v['bookmaker'] in ('PARI', 'Винлайн') and v['odds'] <= 4.0 and half_line(v)
      and v['ev'] >= max(0.05, 0.15 * (1 - v['chance']) + 0.04), 'ev'),
+    # -172: скрытые копии со свежей ценой Pinnacle (pin_fresh_ok) — только запись, не в окне и не в Telegram
+    ('Б1', 'как Б, но цена Pinnacle свежая (≤30 с, после изменения цены конторы) — проверка',
+     lambda v: v['ev'] >= 0.05 and v['odds'] <= 4.0 and pin_fresh_ok(v), 'rel'),
+    ('У1', 'как У, но цена Pinnacle не старше 30 с — проверка', lambda v: u_cond(v) and pin_fresh_ok(v), 'ev'),
+    ('Ф1', 'как Ф, но цена Pinnacle свежая (≤30 с, после изменения цены конторы) — проверка',
+     lambda v: f_cond(v) and pin_fresh_ok(v), 'ev'),
 ]
 # -129 (владелец 25.11: «МАТЧ на аутсайдера вернуть в видимую таблицу, если примерно на 100 ставках CLV держится от +3% на
 # обеих половинах»; отчёт 26.11 00:58: МАТЧ-аутсайдер способа П — 154 ставки с CLV, +5.0%, половины +4.3% (71) / +5.5% (83),
@@ -478,7 +517,9 @@ OLIMP_EXPR_AGE = 15      # цена ноги не старше 15 с
 # Винлайн +9.2% ±6.2 на 13, половины +2.5 / +13.5 — мало и неустойчиво). Только запись: не в окне, не в Telegram; графики — в чат.
 # Цена ноги — пока поток конторы жив (опрос ≤60 с назад): у PARI и Винлайна odds_ts — время последнего ИЗМЕНЕНИЯ цены, не свежесть.
 TEST_EXPR = (('ЭП', 2, 0.08, 'PARI'), ('ЭВ', 2, 0.08, 'Винлайн'),
-             ('ЭА0', 3, 0.05, 'Олимп'), ('ЭБ0', 2, 0.08, 'Олимп'))
+             ('ЭА0', 3, 0.05, 'Олимп'), ('ЭБ0', 2, 0.08, 'Олимп'),
+             ('ЭА1', 3, 0.05, 'Олимп'), ('ЭБ1', 2, 0.08, 'Олимп'))
+FRESH_PIN_EXPR = ('ЭА1', 'ЭБ1')        # -172: как ЭА/ЭБ, но у каждой ноги цена Pinnacle не старше 30 с (pin_fresh_ok)
 # -163 (владелец 05.12: «ни одного выигравшего экспресса с ничьей»; «да» на скрытые копии): ЭА0/ЭБ0 — те же экспрессы Олимпа,
 # но без ног «мало голов» (low_goal_leg): ничья (матч и 1-й тайм) и «Меньше» общего тотала голов (матч и 1-й тайм). Отчёт 05.12 23:31:
 # ноги-ничьи 29 — сыграло 4 при ожидании 9.5 ±2.5, купонов с ничьей 28 — 0 при 3.0; «Меньше» голов в ногах 59 — 19 при 30.4,
@@ -609,6 +650,12 @@ EN_MARK = {'women', 'w', 'u17', 'u18', 'u19', 'u20', 'u21', 'u23', 'ii', 'b', 'r
 EN_COMMON = {'united', 'city', 'town', 'county', 'athletic', 'atletico', 'sporting', 'olympique', 'racing', 'dynamo',
              'dinamo', 'inter', 'saint', 'san', 'santa', 'union', 'rovers', 'wanderers', 'albion', 'deportivo', 'young',
              'boys', 'new', 'north', 'south', 'west', 'east', 'central', 'la', 'el', 'los', 'del', 'royal'}
+# -171 (диагностика 08.12): общие начала названий клубов. Одно такое слово давало 0.75, а похожее написание — 0.64
+# («Hapoel Kfar Saba» ~ hapoel-afula, «Bnei Reineh» ~ bnei-yehuda), и Pinnacle сопоставлялся с чужим матчем того же часа.
+# Теперь сходство считается по остальной части названия, а разные начала («Hapoel» и «Maccabi») — не одна команда.
+EN_PREFIX = {'hapoel', 'maccabi', 'bnei', 'beitar', 'ironi', 'hakoah', 'independiente', 'universidad', 'universitatea',
+             'deportes', 'sportivo', 'sport', 'esporte'}
+EN_RIVAL = {'hapoel', 'maccabi', 'bnei', 'beitar'}     # -175: разные из них — разные клубы одного города
 
 
 def pin_interval(start_ts, now):
@@ -653,11 +700,16 @@ def en_sim(a, b):
     (ca, ma), (cb, mb) = en_tokens(a), en_tokens(b)
     if ma != mb:
         return 0.0
-    sa, sb = ' '.join(ca), ' '.join(cb)
+    pa, pb = set(ca) & EN_RIVAL, set(cb) & EN_RIVAL
+    if pa and pb and not pa & pb:                  # -171: Hapoel Tel Aviv ≠ Maccabi Tel Aviv (-175: только эти начала —
+        return 0.0                                 # «Ironi Kiryat Shmona» = «Hapoel Ironi Kiryat Shmona»)
+    ra = [w for w in ca if w not in EN_PREFIX] or ca
+    rb = [w for w in cb if w not in EN_PREFIX] or cb
+    sa, sb = ' '.join(ra), ' '.join(rb)
     r = difflib.SequenceMatcher(None, sa, sb).ratio()
     if set(ca) <= set(cb) or set(cb) <= set(ca):
         r = max(r, 0.9)
-    elif (set(ca) & set(cb)) - EN_COMMON:
+    elif (set(ra) & set(rb)) - EN_COMMON:
         r = max(r, 0.75)
     return r
 
@@ -731,6 +783,7 @@ class PinnacleFeed:
         self.pin_written = {}       # id odds.ru -> когда последний раз записали в базу
         self.fair_league = {}       # id odds.ru -> лига Pinnacle
         self.taken = {}             # id odds.ru -> id Pinnacle (один матч odds.ru — один матч Pinnacle)
+        self.taken_sc = {}          # -171: id odds.ru -> сходство названий, с которым его забрали
         self.removed = []           # id odds.ru, у которых рынок закрылся
         self.last_req = 0
         self.last_ok = None
@@ -974,7 +1027,7 @@ class PinnacleFeed:
                 by.setdefault(k.get('matchupId'), []).append(k)
         changed = set()
         had = {mid for mid, parts in self.fair_parts.items() if lid in parts}
-        got_parts = {}
+        got_parts, owner = {}, {}
         for pid, ks in by.items():
             self.markets[pid] = ks
             if pid in self.regular:
@@ -989,6 +1042,9 @@ class PinnacleFeed:
             if not got:
                 continue
             mid, swapped = got
+            if owner.get(mid, base) != base:          # -171: матч odds.ru забрал другой матч Pinnacle в этом же опросе —
+                got_parts[mid] = {}                   # цены прежнего сюда не попадают
+            owner[mid] = base
             fair = got_parts.setdefault(mid, {})
             for k in ks:
                 pre = pre_of.get(k.get('period'))
@@ -1024,10 +1080,12 @@ class PinnacleFeed:
                 self.fair_parts.setdefault(mid, {})[lid] = fair
                 changed.add(mid)
         for mid in had - changed:                       # рынок закрыт или матч убран — цену этой лиги не держим
-            self.fair_parts[mid].pop(lid, None)
+            (self.fair_parts.get(mid) or {}).pop(lid, None)   # -175: матч мог уйти к другому матчу Pinnacle (-171)
             changed.add(mid)
         out = []
         for mid in changed:
+            if mid in self.removed and mid in got_parts:     # -175: матч перехвачен в этом опросе — новая цена не удаляется
+                self.removed = [x for x in self.removed if x != mid]
             parts = self.fair_parts.get(mid) or {}
             merged = {}
             for d in parts.values():
@@ -1055,8 +1113,7 @@ class PinnacleFeed:
         for m in matches.values():
             if not m.get('home_en') or abs(m['start'] - r['start']) > 20 * 60:
                 continue
-            if self.taken.get(m['id'], pid) != pid:
-                continue
+            own = self.taken.get(m['id'], pid)
             o_w = is_women(m.get('league'))
             if o_w != p_w:
                 continue
@@ -1066,11 +1123,25 @@ class PinnacleFeed:
                 else:
                     s1, s2 = en_sim(h, m['home_en']), en_sim(a, m['away_en'])
                 sc = (s1 + s2) / 2
+                # -171: матч odds.ru, занятый другим матчем Pinnacle, можно забрать только лучшим сходством (раньше —
+                # кто первый: чужой матч того же часа держал матч, пока свой ещё не появился в списке odds.ru/Pinnacle)
+                if own != pid and (self.match_map.get(own) or (None,))[0] == m['id'] and self.taken_sc.get(m['id'], 0.9) >= sc:
+                    continue
                 if min(s1, s2) >= 0.5 and sc > best_s:
                     best, best_s = (m['id'], swapped), sc
         res = best if best_s >= 0.7 else None
         if res:
+            old = self.taken.get(res[0])
+            if old not in (None, pid) and (self.match_map.get(old) or (None,))[0] == res[0]:
+                self.match_map[old] = None                # проигравший матч Pinnacle отвязан, его цены этого матча — долой
+                self.match_tried[old] = time.time()
+                self.fair.pop(res[0], None)
+                self.fair_parts.pop(res[0], None)
+                self.fair_league.pop(res[0], None)
+                self.removed.append(res[0])
+                self.taken_lost = getattr(self, 'taken_lost', 0) + 1
             self.taken[res[0]] = pid
+            self.taken_sc[res[0]] = best_s
         self.match_map[pid] = res
         self.match_tried[pid] = time.time()
         return res
@@ -1174,10 +1245,14 @@ class DirectFeed:
             if not isinstance(c, dict) or 'e' not in c:
                 continue
             d = self.factors.setdefault(c['e'], {})
+            moved = False
             for f in (c.get('factors') or []):
                 if isinstance(f, dict) and 'f' in f:
+                    if (d.get(f['f']) or {}).get('v') != f.get('v'):
+                        moved = True
                     d[f['f']] = f
-            self.touched[c['e']] = now
+            if moved or c['e'] not in self.touched:
+                self.touched[c['e']] = now          # -175: время ИЗМЕНЕНИЯ цены (полная линия раз в 15 мин его не сбивает)
         for b in (j.get('eventBlocks') or []):
             if isinstance(b, dict) and b.get('eventId') in self.events:
                 self.events[b['eventId']]['_blocked'] = b.get('state') == 'blocked'
@@ -1298,6 +1373,8 @@ class DirectFeed:
 
     def match_to_oddsru(self, ev, matches):
         eid = ev['id']
+        self.ev_seen = getattr(self, 'ev_seen', {})
+        self.ev_seen[eid] = time.time()                 # -170: событие ещё есть у конторы (для claim_match)
         if eid in self.match_map and (self.match_map[eid] or time.time() - self.match_tried.get(eid, 0) < 600):
             return self.match_map[eid]
         best, best_s = None, 0
@@ -1309,10 +1386,35 @@ class DirectFeed:
             sc = (s1 + s2) / 2
             if min(s1, s2) >= 0.55 and sc > best_s:
                 best, best_s = m['id'], sc
-        res = best if best_s >= 0.72 else None
+        res = self.claim_match(eid, best, best_s) if best_s >= 0.72 else None
         self.match_map[eid] = res
         self.match_tried[eid] = time.time()
         return res
+
+    def claim_match(self, eid, mid, sc):
+        """-170 (диагностика 08.12: два события PARI — иорданское и катарское — привязались к одному матчу odds.ru, 70 ставок
+        с чужими ценами Pinnacle): матч odds.ru — только одному событию конторы, с лучшим сходством. Проигравшее событие
+        отвязывается (его счёт лайва больше не пишется в этот матч), равное или худшее — не привязывается."""
+        if not hasattr(self, 'claims'):
+            self.claims, self.claim_sc = {}, {}
+        old = self.claims.get(mid)
+        if old is not None and old != eid and self.claim_alive(old, mid):
+            if self.claim_sc.get(old, 0) >= sc:
+                self.claim_lost = getattr(self, 'claim_lost', 0) + 1
+                return None
+            self.match_map[old] = None                 # отвязать проигравшее событие
+            self.match_tried[old] = time.time()
+            self.claim_lost = getattr(self, 'claim_lost', 0) + 1
+        elif old is not None and old != eid and self.match_map.get(old) == mid:
+            self.match_map[old] = None                 # -175: прежнее событие пропало из выдачи — тоже отвязать: вернётся —
+            self.match_tried[old] = time.time()        # сопоставится заново и отберёт матч, только если сходство лучше
+        self.claims[mid], self.claim_sc[eid] = eid, sc
+        return mid
+
+    def claim_alive(self, old, mid):
+        """событие old держит матч mid: оно к нему привязано и контора показывала его последние 10 мин
+        (событие заменили новым — матч переходит к новому, даже если сходство названий хуже)"""
+        return self.match_map.get(old) == mid and time.time() - getattr(self, 'ev_seen', {}).get(old, 0) < 600
 
 
 SOFA_API = 'https://www.sofascore.com/api/v1'
@@ -2694,6 +2796,8 @@ class WinlineFeed:
         return ev['_wl']['url']
 
     match_to_oddsru = DirectFeed.match_to_oddsru
+    claim_match = DirectFeed.claim_match                # -170
+    claim_alive = DirectFeed.claim_alive
 
 
 # -97, пункт 2 (владелец 22.11: «давай подключим» Олимп вместо Фонбета): цены Олимпа с его сайта — ПОКА ТОЛЬКО В ЖУРНАЛ
@@ -2868,6 +2972,8 @@ class OlimpFeed:
     Интерфейс как у DirectFeed (для direct_values_for). Капча на странице — стоп навсегда (обходить не делаем)."""
     name = 'Олимп'
     SITE = 'https://www.olimp.bet/line/football-100'
+    claim_match = DirectFeed.claim_match                # -170: матч odds.ru — одному событию Олимпа
+    claim_alive = DirectFeed.claim_alive
     SAMPLES = 0             # -151: сколько полных ответов platform-api класть в отчёт (0 — не класть)
     API = 'https://www.olimp.bet/platform-api/'      # -152: новый сайт (с 30.11); старый /api/v4/0/line/ отдаёт страницу
 
@@ -3295,18 +3401,24 @@ class OlimpFeed:
             return None
     def match_to_oddsru(self, ev, matches):
         eid = ev['id']
+        self.ev_seen = getattr(self, 'ev_seen', {})
+        self.ev_seen[eid] = time.time()                 # -170: событие ещё есть у конторы (для claim_match)
         if eid in self.match_map and (self.match_map[eid] or time.time() - self.match_tried.get(eid, 0) < 600):
             return self.match_map[eid]
         res = DirectFeed.match_to_oddsru(self, ev, matches)
         if res is None and ev.get('en'):          # русские названия не сошлись — английские (из названия Олимпа)
             best, best_s = None, 0
+            cl = getattr(self, 'claims', {})
             for m in matches.values():
                 if not m.get('home_en') or abs(m['start'] - ev['startTime']) > 20 * 60:
                     continue
+                own = cl.get(m['id'])
+                if own not in (None, eid) and self.claim_alive(own, m['id']):
+                    continue                      # -170: матч уже за другим событием Олимпа (по русским названиям)
                 s1, s2 = en_sim(ev['en'][0], m['home_en']), en_sim(ev['en'][1], m['away_en'])
                 if min(s1, s2) >= 0.6 and (s1 + s2) / 2 > best_s:
                     best, best_s = m['id'], (s1 + s2) / 2
-            res = best if best_s >= 0.7 else None
+            res = self.claim_match(eid, best, best_s) if best_s >= 0.7 else None      # -170: один к одному
             self.match_map[eid] = res
         return res
 
@@ -3537,6 +3649,11 @@ def db_open():
         con.execute('ALTER TABLE ext_live ADD COLUMN note TEXT')   # -144: FotMob пишет «перенесён / отменён / прерван»
     if 'void' not in [r[1] for r in con.execute('PRAGMA table_info(paper2)')]:
         con.execute('ALTER TABLE paper2 ADD COLUMN void INT')      # -144: матч не состоялся — возврат
+    if 'fin_ts' not in [r[1] for r in con.execute('PRAGMA table_info(bk_scores)')]:
+        con.execute('ALTER TABLE bk_scores ADD COLUMN fin_ts REAL')  # -175: когда в счёте матча впервые появилось «ИТОГ»
+    for t in ('paper2', 'cand'):                                   # -172: на сколько с цена конторы новее цены Pinnacle
+        if 'pin_lag' not in [r[1] for r in con.execute(f'PRAGMA table_info({t})')]:
+            con.execute(f'ALTER TABLE {t} ADD COLUMN pin_lag REAL')
     con.execute('CREATE INDEX IF NOT EXISTS pin_idx ON pin (match_id, market, ts)')
     con.execute('DELETE FROM pin WHERE ts < ?', (time.time() - 4 * 86400,))   # цены старше 4 дней не нужны
     con.commit()
@@ -5659,6 +5776,9 @@ class Collector:
             if not fam.endswith('1x2') and v['line'] is None:
                 continue
             v['odds_age'] = round(now - v['odds_ts'], 1) if v.get('odds_ts') else None
+            # -172: >0 — контора сменила цену после последнего опроса Pinnacle (у Олимпа odds_ts — время снятия цены)
+            v['pin_lag'] = (round(v['odds_ts'] - v['pin_ts'], 1) if v.get('odds_ts') and v.get('pin_ts')
+                            and v['bookmaker'] != 'Винлайн' else None)
             # -108 (отчёт 22.11 19:26: Олимп CLV +6.7%, но строки за ~17 мин до начала, а цена Олимпа обновляется раз в
             # несколько минут — такую цену на сайте могло уже не быть): Олимп в журнал — только с ценой не старше 2 мин
             if v['bookmaker'] == 'Олимп' and (v['odds_age'] is None or v['odds_age'] > OLIMP_MAX_AGE):
@@ -5676,12 +5796,12 @@ class Collector:
                                                          (code, v['match_id'], v['src'])).fetchone():
                     continue
                 cur.execute('INSERT OR IGNORE INTO paper2 (created, match_id, title, league, start_ts, strategy, event,'
-                            ' src, bookmaker, market_name, outcome, line, odds, fair, ev, rel, pin_age, fam, bk_url) VALUES'
-                            ' (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                            ' src, bookmaker, market_name, outcome, line, odds, fair, ev, rel, pin_age, fam, bk_url, pin_lag)'
+                            ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                             (now, v['match_id'], v['match'], v['league'], v['start_ts'], code,
                              event_group(event_of(v)), v['src'],
                              v['bookmaker'], v['market_name'], v['outcome'], v['line'], v['odds'], v['fair'],
-                             v['ev'], v['rel'], v.get('pin_age'), event_of(v), v.get('bk_url')))
+                             v['ev'], v['rel'], v.get('pin_age'), event_of(v), v.get('bk_url'), v.get('pin_lag')))
                 added += cur.rowcount
                 if cur.rowcount and code == 'У':      # -130: держится ли цена через 60/90/120 с
                     cur.execute('INSERT INTO leg_check (kind, ref, match_id, fam, outcome, line, odds0, t0) VALUES'
@@ -5692,10 +5812,11 @@ class Collector:
             for v in rows:
                 if v['ev'] >= CAND_MIN_EV and v['odds'] <= 4.0:
                     cur.execute('INSERT OR IGNORE INTO cand (match_id, bookmaker, src, market_name, outcome, line,'
-                                ' start_ts, first_seen, odds, fair, ev, pin_age, fam, odds_age) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                                ' start_ts, first_seen, odds, fair, ev, pin_age, fam, odds_age, pin_lag)'
+                                ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                                 (v['match_id'], v['bookmaker'], v['src'], v['market_name'], v['outcome'], v['line'],
                                  v['start_ts'], now, v['odds'], v['fair'], v['ev'], v.get('pin_age'), event_of(v),
-                                 v.get('odds_age')))
+                                 v.get('odds_age'), v.get('pin_lag')))
         except Exception as e:
             add_error('бумажная ставка: ' + str(e)[:100])
         self.con.commit()
@@ -5865,7 +5986,8 @@ class Collector:
         for eid, legs_s in self.con.execute(
                 "SELECT id, legs FROM expr WHERE (kind IS NOT NULL OR legs LIKE '%\"early\"%')"
                 " AND status IN ('выигрыш','проигрыш','возврат')"
-                " AND settled > ? AND legs LIKE '%start_ts%'", (now - 3 * 86400,)).fetchall():
+                " AND settled > ? AND legs LIKE '%start_ts%'",
+                (now - 3 * 86400 if getattr(self, 'early_fixed', False) else 0,)).fetchall():   # -174: первый раз — все
             legs = json.loads(legs_s)
             ch = reopen = False
             for l in legs:
@@ -5888,14 +6010,28 @@ class Collector:
                     except Exception:
                         l['clv'] = None
                 ch = True
+            # -173: купон решили только досрочные ноги, а итога по ним за 2 дня так и нет — «нет данных», как у одиночных
+            # (проигрыш, подтверждённый итогом другой ноги, остаётся проигрышем)
+            unconf = [l for l in legs if l.get('early') and not l.get('void')]
+            if not reopen and unconf and now - max(l['start_ts'] for l in unconf) > 2 * 86400:
+                b = lambda l: split_fam(l['fam'])[1]
+                final_lost = any(l.get('res') and not l.get('early') and not l.get('void')
+                                 and settle_one(b(l), l['outcome'], l['line'], l['odds'], *l['res']) <= -1
+                                 for l in legs)
+                if not final_lost:
+                    self.con.execute("UPDATE expr SET status='нет данных', mult=NULL, settled=?, legs=? WHERE id=?",
+                                     (now, json.dumps(legs, ensure_ascii=False), eid))
+                    log(f'экспресс {eid}: решён досрочными ногами без итога за 2 дня → «нет данных»')
+                    continue
             if reopen:
                 self.con.execute("UPDATE expr SET status='open', mult=NULL, settled=NULL, legs=? WHERE id=?",
                                  (json.dumps(legs, ensure_ascii=False), eid))
             elif ch:
                 self.con.execute('UPDATE expr SET legs=? WHERE id=?', (json.dumps(legs, ensure_ascii=False), eid))
+        self.early_fixed = True
         self.con.commit()
 
-    def olimp_legs(self, now, bk='Олимп', no_low=False):
+    def olimp_legs(self, now, bk='Олимп', no_low=False, fresh_pin=False):
         """-130: ноги экспрессов Олимпа — цена с сайта не старше 15 с, кф до 4, линия без возврата, рынок рассчитывается
         по счёту (матч, 1-й тайм, угловые), до матча ≥10 мин; по одной лучшей (по перевесу) на матч.
         -147: то же для PARI и Винлайна (bk) — вместо возраста цены поток конторы опрошен ≤60 с назад.
@@ -5920,10 +6056,14 @@ class Collector:
                 continue
             if no_low and low_goal_leg(fam, v['outcome']):
                 continue
+            if fresh_pin:                                       # -172: ЭА1/ЭБ1 — цена Pinnacle ноги свежая
+                pl = round(v['odds_ts'] - v['pin_ts'], 1) if v.get('odds_ts') and v.get('pin_ts') else None
+                if not pin_fresh_ok(dict(v, pin_lag=pl)):
+                    continue
             ln = v.get('line') if v.get('line') is not None else (None if base == '1x2' else line_of(v['outcome']))
             leg = {'mid': v['match_id'], 'fam': fam, 'outcome': v['outcome'], 'line': ln, 'odds': v['odds'],
                    'fair': v.get('fair'), 'ev': round(v['ev'], 4), 'start_ts': v['start_ts'], 'title': v.get('match', ''),
-                   'mname': v.get('market_name', ''), 'url': v.get('bk_url') or ''}
+                   'mname': v.get('market_name', ''), 'url': v.get('bk_url') or '', 'pin_age': v.get('pin_age')}
             if v['match_id'] not in by or leg['ev'] > by[v['match_id']]['ev']:
                 by[v['match_id']] = leg
         return by
@@ -5937,9 +6077,9 @@ class Collector:
             self.oexpr_ts = now
             lby = {}
             for kind, n, thr, bk in [(k, n, t, 'Олимп') for k, n, t in OLIMP_EXPR] + list(TEST_EXPR):
-                lk = (bk, kind in NO_LOW_EXPR)
+                lk = (bk, kind in NO_LOW_EXPR, kind in FRESH_PIN_EXPR)
                 if lk not in lby:
-                    lby[lk] = self.olimp_legs(now, bk, kind in NO_LOW_EXPR)
+                    lby[lk] = self.olimp_legs(now, bk, kind in NO_LOW_EXPR, kind in FRESH_PIN_EXPR)
                 legs = lby[lk]
                 used = {m for (lg,) in self.con.execute('SELECT legs FROM expr WHERE kind=?', (kind,))
                         for m in (l['mid'] for l in json.loads(lg))}
@@ -5953,7 +6093,7 @@ class Collector:
                     cur = self.con.execute('INSERT INTO expr (created, size, bookmaker, legs, odds, ev_prod, legs_now, kind)'
                                            ' VALUES (?,?,?,?,?,?,?,?)', (now, n, bk, json.dumps(pick, ensure_ascii=False),
                                                                         round(odds, 3), round(evp - 1, 4), len(legs), kind))
-                    for l in (pick if bk == 'Олимп' and kind not in NO_LOW_EXPR else ()):   # проверка цены — только Олимп (не копии)
+                    for l in (pick if bk == 'Олимп' and kind not in NO_LOW_EXPR + FRESH_PIN_EXPR else ()):   # проверка цены — только Олимп (не копии)
                         self.con.execute('INSERT INTO leg_check (kind, ref, match_id, fam, outcome, line, odds0, t0) VALUES'
                                          ' (?,?,?,?,?,?,?,?)', (kind, cur.lastrowid, l['mid'], l['fam'], l['outcome'],
                                                                 l['line'], l['odds'], now))
@@ -6005,11 +6145,17 @@ class Collector:
                 self.con.execute('INSERT OR IGNORE INTO bk_final VALUES (?)', (mid,))
 
     def settle_paper(self):
+        if not getattr(self, 'corner_fixed', False):     # -173: один раз после запуска
+            self.corner_fixed = True
+            try:
+                self.corner_refix()
+            except Exception as e:
+                log('пересчёт угловых по застывшему лайву: ' + str(e).splitlines()[0][:150])
         # -144 (владелец 27.11: Усти-над-Лабем — Кромержиж «отменён», Дордрехт — Витесс «перенесён» — а программа ждала счёт):
         # матч, отмеченный владельцем как несостоявшийся (кнопка в окне ставок, manual_scores part 'x'), — все его ставки
         # «возврат» (0 ₽), как у конторы при несостоявшемся матче
         nv = self.con.execute("UPDATE paper2 SET status='возврат', profit=0, settled=?, void=1, clv=NULL"
-                              " WHERE status IN ('open','нет данных') AND match_id IN"
+                              " WHERE void IS NULL AND (status IN ('open','нет данных') OR COALESCE(early, 0) = 1) AND match_id IN"
                               " (SELECT match_id FROM manual_scores WHERE part='x')", (time.time(),)).rowcount
         if nv:
             log(f'возврат по несостоявшимся матчам: {nv} ставок')
@@ -6054,12 +6200,22 @@ class Collector:
             pr = settle_one(event, outcome, line, odds, home, away)
             st = 'выигрыш' if pr > 0 else ('проигрыш' if pr < 0 else 'возврат')
             cf, clv = self.closing_fair(mid, fam_of.get(pid, event), outcome, line, start_ts, odds)
-            self.con.execute('UPDATE paper2 SET status=?, profit=?, closing_fair=?, clv=?, settled=?, res_h=?, res_a=?,'
-                             ' close_ts=? WHERE id=?', (st, pr, cf, clv, time.time(), home, away,
-                                                        self.close_ts if cf else None, pid))
+            # -175: при пересчёте (reopen) цен Pinnacle старше 4 дней уже нет — прежние CLV и время расчёта не стираются
+            self.con.execute('UPDATE paper2 SET status=?, profit=?, closing_fair=COALESCE(?, closing_fair), clv=COALESCE(?, clv),'
+                             ' settled=COALESCE(settled, ?), res_h=?, res_a=?, close_ts=COALESCE(?, close_ts) WHERE id=?',
+                             (st, pr, cf, clv, time.time(), home, away, self.close_ts if cf else None, pid))
             n += 1
         self.con.execute("UPDATE paper2 SET status='нет данных', settled=? WHERE status='open' AND start_ts < ?",
                          (time.time(), time.time() - 2 * 86400))
+        # -173 (диагностика 08.12, ошибка 5): досрочный расчёт однобокий — по лайву решаются только проигрыш «Меньше» и выигрыш
+        # «Больше»; выигравшие «Меньше» того же матча без итога уходят в «нет данных», а досрочные оставались в итогах (отчёт
+        # 08.12: 106 ставок, 95 проигрышей «Меньше»). Досрочная ставка без подтверждения итогом за 2 дня — тоже «нет данных»
+        # (минута и счёт досрочного расчёта остаются для показа).
+        ne = self.con.execute("UPDATE paper2 SET status='нет данных', profit=NULL, settled=? WHERE COALESCE(early, 0) = 1"
+                              " AND void IS NULL AND status IN ('выигрыш','проигрыш','возврат') AND start_ts < ?",
+                              (time.time(), time.time() - 2 * 86400)).rowcount
+        if ne:
+            log(f'досрочные ставки без итога за 2 дня → «нет данных»: {ne}')
         # журнал CLV: после начала матча последняя цена Pinnacle до старта уже известна
         for mid, bk, mname, outcome, line, start_ts, odds, fam in self.con.execute(
                 'SELECT match_id, bookmaker, market_name, outcome, line, start_ts, odds, fam FROM cand'
@@ -6153,6 +6309,10 @@ class Collector:
             if mid and self.bk_known.get(eid) != mid:
                 self.con.execute('INSERT OR REPLACE INTO bk_events VALUES (?,?)', (eid, mid))
                 self.bk_known[eid] = mid
+            elif not mid and eid in self.bk_known:
+                # -170: событие отвязано (матч достался другому событию конторы) — его счёт больше не пишется в чужой матч
+                self.con.execute('DELETE FROM bk_events WHERE event_id=?', (eid,))
+                del self.bk_known[eid]
         corners = {e['parentId']: e['id'] for e in f.events.values()
                    if e.get('parentId') and e.get('name') == 'угловые'}
         # -128: матчи с открытой ставкой на угловые (любой способ и контора) — для них угловые ищутся и запросом табло матча
@@ -6197,9 +6357,10 @@ class Collector:
                 if src in (None, 'табло матча'):  # табло матча — спрашивать снова (раз в 15 с), иначе угловые застынут
                     need.append((e['id'], mid))
             for part, s1, s2, cm in rows:
-                self.con.execute('INSERT INTO bk_scores (match_id, part, s1, s2, comment, ts) VALUES (?,?,?,?,?,?)'
+                self.con.execute('INSERT INTO bk_scores (match_id, part, s1, s2, comment, ts, fin_ts) VALUES (?,?,?,?,?,?,?)'
                                  ' ON CONFLICT (match_id, part) DO UPDATE SET s1=excluded.s1, s2=excluded.s2,'
-                                 ' comment=excluded.comment, ts=excluded.ts', (mid, part, s1, s2, cm, now))
+                                 ' comment=excluded.comment, ts=excluded.ts, fin_ts=COALESCE(bk_scores.fin_ts, excluded.fin_ts)',
+                                 (mid, part, s1, s2, cm, now, now if 'ИТОГ' in (cm or '') else None))
             if isinstance(m.get('timerSeconds'), (int, float)):
                 self.con.execute('UPDATE bk_scores SET tsec=?, tdir=?, tupd=? WHERE match_id=? AND part=?',
                                  (m['timerSeconds'], m.get('timerDirection'), m.get('timerUpdateTimestampMsec'), mid, 'ft'))
@@ -6547,6 +6708,17 @@ class Collector:
                                                'what': what, 'at': now_str()}])[-200:]
         log(f'итог матча {mid}: {what}')
 
+    def reopen_corners(self, mid):
+        """-175: ставки матча на угловые (и купоны с ногой на угловые этого матча) — снова открыть для пересчёта. CLV и время
+        расчёта не стираются (у старых матчей цен Pinnacle уже нет — settle_paper их не перезаписывает пустыми)."""
+        n = self.con.execute("UPDATE paper2 SET status='open', profit=NULL, res_h=NULL, res_a=NULL WHERE match_id=?"
+                             " AND COALESCE(fam, event) LIKE 'c!_%' ESCAPE '!' AND status IN ('выигрыш','проигрыш','возврат')",
+                             (mid,)).rowcount
+        for eid, legs in self.con.execute("SELECT id, legs FROM expr WHERE status != 'open' AND size > 0").fetchall():
+            if any(l.get('mid') == mid and str(l.get('fam', '')).startswith('c_') for l in json.loads(legs or '[]')):
+                self.con.execute("UPDATE expr SET status='open', mult=NULL WHERE id=?", (eid,))
+        return n
+
     def reopen_match(self, mid):
         """-121: рассчитанные по неверному итогу ставки матча — снова открыть, их пересчитает settle_paper"""
         n = self.con.execute("UPDATE paper2 SET status='open', profit=NULL, settled=NULL, res_h=NULL, res_a=NULL"
@@ -6636,10 +6808,51 @@ class Collector:
         d = {'hthg': None, 'htag': None, 'hc': None, 'ac': None}
         if 'h1' in sc and (not res or (sc['h1'][0] <= res[0] and sc['h1'][1] <= res[1])):
             d['hthg'], d['htag'] = sc['h1'][:2]
+        # -173 (диагностика 08.12): угловые лайва застывали раньше конца матча — подсобытие «угловые» пропадало из потока
+        # около 88-й минуты, а счёт матча шёл дальше (42 матча расходятся с FotMob, у 39 у конторы меньше; «Меньше» выигрывали
+        # чаще, чем на деле). Угловые засчитываются, только если их видели не раньше чем за BK_CORNER_TOL до последнего
+        # показа счёта матча.
         if res and 'c' in sc and 'ft' in sc and tuple(sc['ft'][:2]) == tuple(res) \
-                and sc['c'][2] >= start_ts + 105 * 60:
+                and sc['c'][2] >= start_ts + 105 * 60 and not self.corners_frozen(mid):
             d['hc'], d['ac'] = sc['c'][:2]
         return d
+
+    def corners_frozen(self, mid):
+        """-173/-175: угловые лайва пропали из потока раньше конца матча. Конец матча — когда в счёте впервые появилось
+        «ИТОГ» (fin_ts; матч после свистка ещё висит в лайве с «ИТОГ», а подсобытие «угловые» могут закрыть на свистке),
+        иначе — последний показ счёта матча. Угловые видели раньше этого более чем на BK_CORNER_TOL — застыли."""
+        r = {p: (ts, fin) for p, ts, fin in self.con.execute(
+            "SELECT part, ts, fin_ts FROM bk_scores WHERE match_id=? AND part IN ('c', 'ft')", (mid,))}
+        if 'c' not in r or 'ft' not in r:
+            return False
+        end = r['ft'][1] or r['ft'][0]
+        return r['c'][0] < end - BK_CORNER_TOL
+
+    def corner_refix(self):
+        """-173: один раз — ставки на угловые, рассчитанные по застывшему счёту лайва: если теперь другой источник
+        (football-data, FotMob/Sofascore, ручной ввод) даёт другой счёт угловых — матч открыть заново (reopen_match),
+        его пересчитают settle_paper и expr_step. Без другого источника — как было (в журнал — сколько таких)."""
+        self.con.execute('CREATE TABLE IF NOT EXISTS fixes (name TEXT PRIMARY KEY, ts REAL)')
+        if self.con.execute("SELECT 1 FROM fixes WHERE name='corner173'").fetchone():
+            return 0
+        n = left = 0
+        for mid, st, h, a in self.con.execute(
+                "SELECT match_id, MIN(start_ts), MAX(res_h), MAX(res_a) FROM paper2 WHERE COALESCE(fam, event) LIKE 'c!_%'"
+                " ESCAPE '!' AND status IN ('выигрыш','проигрыш','возврат') AND COALESCE(early, 0) = 0 AND void IS NULL"
+                " AND res_h IS NOT NULL GROUP BY match_id").fetchall():
+            if not self.corners_frozen(mid):
+                continue                                  # счёт угловых лайва не застывал
+            new = self.score_for('c_total', mid, st)
+            if new and tuple(new) != (h, a):
+                self.reopen_corners(mid)                  # -175: только угловые — остальные ставки матча верны
+                n += 1
+            elif not new:
+                left += 1
+        self.con.execute("INSERT OR REPLACE INTO fixes VALUES ('corner173', ?)", (time.time(),))
+        self.con.commit()
+        if n or left:
+            log(f'угловые по застывшему лайву: пересчитываются {n} матчей, без другого источника {left}')
+        return n
 
     def direct_values_for(self, f):
         now = time.time()
@@ -6664,6 +6877,9 @@ class Collector:
                 cv['матчей без цены Pinnacle'] += 1
                 continue
             jk = f.journal_keys(ev['id']) if hasattr(f, 'journal_keys') else set()
+            # -175: цена угловых и 1-го тайма PARI меняется в подсобытии — время изменения берётся и по нему
+            ots = max([f.touched.get(ev['id'], f.last_full) or 0] +
+                      [f.touched.get(cid, 0) or 0 for cid, _p in (getattr(f, 'kids', {}) or {}).get(ev['id'], [])]) or None
             oo = f.odds_of(ev['id'])
             cv['матчей с ценой Pinnacle'] += 1
             for fam in ('total', 'ah', 'c_total', 'c_tt1', 'c_tt2'):
@@ -6699,7 +6915,7 @@ class Collector:
                               'market_name': market_name,
                               'outcome': outcome, 'odds': odd, 'fair': round((1 - p_push) / p_win, 3),
                               'p_win': p_win, 'p_push': p_push, 'pin_odds': po[i],
-                              'ev': ev_, 'source': 'сайт', 'pin_ts': pts, 'odds_ts': f.touched.get(ev['id'], f.last_full),
+                              'ev': ev_, 'source': 'сайт', 'pin_ts': pts, 'odds_ts': ots,
                               'bk_url': f.event_url(ev),
                               'bk_title': f"{ev.get('team1', '')} — {ev.get('team2', '')}" if ev.get('team1') else None,
                               'mo': (f.match_odds(ev) if hasattr(f, 'match_odds') else
@@ -6708,8 +6924,8 @@ class Collector:
                         new[k]['jo'] = True        # -152: только журнал CLV (чьи это команды — не проверено)
                     if ev_ >= 0.03 and hasattr(f, 'hurry'):
                         f.hurry(ev['id'], corners=key[0].startswith('c'))
-                    if now - pts > 60 and ev_ >= 0.03:
-                        urgent.append(mid)
+                    if ev_ >= 0.03 and (now - pts > 60 or new[k]['odds_ts'] > pts + 5):
+                        urgent.append(mid)         # -172: и когда контора сменила цену после опроса Pinnacle
         with STATE.lock:
             for k in [k for k in STATE.direct_values if k[1] == f.name and k not in new]:
                 STATE.direct_values.pop(k)
@@ -7232,6 +7448,10 @@ CHART_TITLES = {
     'ЭП': 'Экспресс 2 ноги · PARI · перевес от 8%', 'ЭВ': 'Экспресс 2 ноги · Винлайн · перевес от 8%',
     'ЭА0': 'Экспресс 3 ноги · Олимп · перевес от 5%, без ничьих и «меньше» голов',
     'ЭБ0': 'Экспресс 2 ноги · Олимп · перевес от 8%, без ничьих и «меньше» голов',
+    'Б1': 'Одиночные · все рынки · перевес от 5%, свежая цена Pinnacle', 'У1': 'Одиночные · Олимп · налоговый порог, свежая цена Pinnacle',
+    'Ф1': 'Одиночные · PARI и Винлайн · налоговый порог, свежая цена Pinnacle',
+    'ЭА1': 'Экспресс 3 ноги · Олимп · перевес от 5%, свежая цена Pinnacle',
+    'ЭБ1': 'Экспресс 2 ноги · Олимп · перевес от 8%, свежая цена Pinnacle',
     'X6': 'Экспресс 6 ног · PARI и Олимп · «меньше» угловых команд',
 }
 CHART_VISIBLE = ('У', 'ЭБ', 'ЭА')
@@ -8887,7 +9107,7 @@ def save_pin_state(pin):
     with pin.lock:
         data = {'saved': time.time(), 'leagues': pin.leagues, 'regular': pin.regular, 'special': pin.special,
                 'match_map': pin.match_map, 'fair': pin.fair, 'fair_parts': pin.fair_parts, 'fair_league': pin.fair_league,
-                'taken': pin.taken, 'pin_written': pin.pin_written}
+                'taken': pin.taken, 'taken_sc': pin.taken_sc, 'pin_written': pin.pin_written}
         blob = pickle.dumps(data)
     tmp = PIN_STATE.with_suffix('.tmp')
     tmp.write_bytes(blob)
@@ -8908,7 +9128,8 @@ def load_pin_state(pin, max_age=900):
     if time.time() - data.get('saved', 0) > max_age:
         return 0
     with pin.lock:
-        for k in ('leagues', 'regular', 'special', 'match_map', 'fair', 'fair_parts', 'fair_league', 'taken', 'pin_written'):
+        for k in ('leagues', 'regular', 'special', 'match_map', 'fair', 'fair_parts', 'fair_league', 'taken', 'taken_sc',
+                  'pin_written'):
             getattr(pin, k).update(data.get(k) or {})
         pin.pending |= set(pin.fair)           # основной цикл перенесёт их в окно, как только появится список матчей
     return len(pin.fair)
