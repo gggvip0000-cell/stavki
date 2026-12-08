@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.08-173"
+VERSION = "2026.12.08-174"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -5970,7 +5970,8 @@ class Collector:
         for eid, legs_s in self.con.execute(
                 "SELECT id, legs FROM expr WHERE (kind IS NOT NULL OR legs LIKE '%\"early\"%')"
                 " AND status IN ('выигрыш','проигрыш','возврат')"
-                " AND settled > ? AND legs LIKE '%start_ts%'", (now - 3 * 86400,)).fetchall():
+                " AND settled > ? AND legs LIKE '%start_ts%'",
+                (now - 3 * 86400 if getattr(self, 'early_fixed', False) else 0,)).fetchall():   # -174: первый раз — все
             legs = json.loads(legs_s)
             ch = reopen = False
             for l in legs:
@@ -5993,11 +5994,25 @@ class Collector:
                     except Exception:
                         l['clv'] = None
                 ch = True
+            # -173: купон решили только досрочные ноги, а итога по ним за 2 дня так и нет — «нет данных», как у одиночных
+            # (проигрыш, подтверждённый итогом другой ноги, остаётся проигрышем)
+            unconf = [l for l in legs if l.get('early') and not l.get('void')]
+            if not reopen and unconf and now - max(l['start_ts'] for l in unconf) > 2 * 86400:
+                b = lambda l: split_fam(l['fam'])[1]
+                final_lost = any(l.get('res') and not l.get('early') and not l.get('void')
+                                 and settle_one(b(l), l['outcome'], l['line'], l['odds'], *l['res']) <= -1
+                                 for l in legs)
+                if not final_lost:
+                    self.con.execute("UPDATE expr SET status='нет данных', mult=NULL, settled=?, legs=? WHERE id=?",
+                                     (now, json.dumps(legs, ensure_ascii=False), eid))
+                    log(f'экспресс {eid}: решён досрочными ногами без итога за 2 дня → «нет данных»')
+                    continue
             if reopen:
                 self.con.execute("UPDATE expr SET status='open', mult=NULL, settled=NULL, legs=? WHERE id=?",
                                  (json.dumps(legs, ensure_ascii=False), eid))
             elif ch:
                 self.con.execute('UPDATE expr SET legs=? WHERE id=?', (json.dumps(legs, ensure_ascii=False), eid))
+        self.early_fixed = True
         self.con.commit()
 
     def olimp_legs(self, now, bk='Олимп', no_low=False, fresh_pin=False):
@@ -6175,6 +6190,15 @@ class Collector:
             n += 1
         self.con.execute("UPDATE paper2 SET status='нет данных', settled=? WHERE status='open' AND start_ts < ?",
                          (time.time(), time.time() - 2 * 86400))
+        # -173 (диагностика 08.12, ошибка 5): досрочный расчёт однобокий — по лайву решаются только проигрыш «Меньше» и выигрыш
+        # «Больше»; выигравшие «Меньше» того же матча без итога уходят в «нет данных», а досрочные оставались в итогах (отчёт
+        # 08.12: 106 ставок, 95 проигрышей «Меньше»). Досрочная ставка без подтверждения итогом за 2 дня — тоже «нет данных»
+        # (минута и счёт досрочного расчёта остаются для показа).
+        ne = self.con.execute("UPDATE paper2 SET status='нет данных', profit=NULL, settled=? WHERE COALESCE(early, 0) = 1"
+                              " AND status IN ('выигрыш','проигрыш','возврат') AND start_ts < ?",
+                              (time.time(), time.time() - 2 * 86400)).rowcount
+        if ne:
+            log(f'досрочные ставки без итога за 2 дня → «нет данных»: {ne}')
         # журнал CLV: после начала матча последняя цена Pinnacle до старта уже известна
         for mid, bk, mname, outcome, line, start_ts, odds, fam in self.con.execute(
                 'SELECT match_id, bookmaker, market_name, outcome, line, start_ts, odds, fam FROM cand'
