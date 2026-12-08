@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.08-170"
+VERSION = "2026.12.08-171"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -611,6 +611,11 @@ EN_MARK = {'women', 'w', 'u17', 'u18', 'u19', 'u20', 'u21', 'u23', 'ii', 'b', 'r
 EN_COMMON = {'united', 'city', 'town', 'county', 'athletic', 'atletico', 'sporting', 'olympique', 'racing', 'dynamo',
              'dinamo', 'inter', 'saint', 'san', 'santa', 'union', 'rovers', 'wanderers', 'albion', 'deportivo', 'young',
              'boys', 'new', 'north', 'south', 'west', 'east', 'central', 'la', 'el', 'los', 'del', 'royal'}
+# -171 (диагностика 08.12): общие начала названий клубов. Одно такое слово давало 0.75, а похожее написание — 0.64
+# («Hapoel Kfar Saba» ~ hapoel-afula, «Bnei Reineh» ~ bnei-yehuda), и Pinnacle сопоставлялся с чужим матчем того же часа.
+# Теперь сходство считается по остальной части названия, а разные начала («Hapoel» и «Maccabi») — не одна команда.
+EN_PREFIX = {'hapoel', 'maccabi', 'bnei', 'beitar', 'ironi', 'hakoah', 'independiente', 'universidad', 'universitatea',
+             'deportes', 'sportivo', 'sport', 'esporte'}
 
 
 def pin_interval(start_ts, now):
@@ -655,11 +660,16 @@ def en_sim(a, b):
     (ca, ma), (cb, mb) = en_tokens(a), en_tokens(b)
     if ma != mb:
         return 0.0
-    sa, sb = ' '.join(ca), ' '.join(cb)
+    pa, pb = set(ca) & EN_PREFIX, set(cb) & EN_PREFIX
+    if pa and pb and not pa & pb:                  # -171: Hapoel Tel Aviv ≠ Maccabi Tel Aviv
+        return 0.0
+    ra = [w for w in ca if w not in EN_PREFIX] or ca
+    rb = [w for w in cb if w not in EN_PREFIX] or cb
+    sa, sb = ' '.join(ra), ' '.join(rb)
     r = difflib.SequenceMatcher(None, sa, sb).ratio()
     if set(ca) <= set(cb) or set(cb) <= set(ca):
         r = max(r, 0.9)
-    elif (set(ca) & set(cb)) - EN_COMMON:
+    elif (set(ra) & set(rb)) - EN_COMMON:
         r = max(r, 0.75)
     return r
 
@@ -733,6 +743,7 @@ class PinnacleFeed:
         self.pin_written = {}       # id odds.ru -> когда последний раз записали в базу
         self.fair_league = {}       # id odds.ru -> лига Pinnacle
         self.taken = {}             # id odds.ru -> id Pinnacle (один матч odds.ru — один матч Pinnacle)
+        self.taken_sc = {}          # -171: id odds.ru -> сходство названий, с которым его забрали
         self.removed = []           # id odds.ru, у которых рынок закрылся
         self.last_req = 0
         self.last_ok = None
@@ -976,7 +987,7 @@ class PinnacleFeed:
                 by.setdefault(k.get('matchupId'), []).append(k)
         changed = set()
         had = {mid for mid, parts in self.fair_parts.items() if lid in parts}
-        got_parts = {}
+        got_parts, owner = {}, {}
         for pid, ks in by.items():
             self.markets[pid] = ks
             if pid in self.regular:
@@ -991,6 +1002,9 @@ class PinnacleFeed:
             if not got:
                 continue
             mid, swapped = got
+            if owner.get(mid, base) != base:          # -171: матч odds.ru забрал другой матч Pinnacle в этом же опросе —
+                got_parts[mid] = {}                   # цены прежнего сюда не попадают
+            owner[mid] = base
             fair = got_parts.setdefault(mid, {})
             for k in ks:
                 pre = pre_of.get(k.get('period'))
@@ -1057,8 +1071,7 @@ class PinnacleFeed:
         for m in matches.values():
             if not m.get('home_en') or abs(m['start'] - r['start']) > 20 * 60:
                 continue
-            if self.taken.get(m['id'], pid) != pid:
-                continue
+            own = self.taken.get(m['id'], pid)
             o_w = is_women(m.get('league'))
             if o_w != p_w:
                 continue
@@ -1068,11 +1081,25 @@ class PinnacleFeed:
                 else:
                     s1, s2 = en_sim(h, m['home_en']), en_sim(a, m['away_en'])
                 sc = (s1 + s2) / 2
+                # -171: матч odds.ru, занятый другим матчем Pinnacle, можно забрать только лучшим сходством (раньше —
+                # кто первый: чужой матч того же часа держал матч, пока свой ещё не появился в списке odds.ru/Pinnacle)
+                if own != pid and (self.match_map.get(own) or (None,))[0] == m['id'] and self.taken_sc.get(m['id'], 0.9) >= sc:
+                    continue
                 if min(s1, s2) >= 0.5 and sc > best_s:
                     best, best_s = (m['id'], swapped), sc
         res = best if best_s >= 0.7 else None
         if res:
+            old = self.taken.get(res[0])
+            if old not in (None, pid) and (self.match_map.get(old) or (None,))[0] == res[0]:
+                self.match_map[old] = None                # проигравший матч Pinnacle отвязан, его цены этого матча — долой
+                self.match_tried[old] = time.time()
+                self.fair.pop(res[0], None)
+                self.fair_parts.pop(res[0], None)
+                self.fair_league.pop(res[0], None)
+                self.removed.append(res[0])
+                self.taken_lost = getattr(self, 'taken_lost', 0) + 1
             self.taken[res[0]] = pid
+            self.taken_sc[res[0]] = best_s
         self.match_map[pid] = res
         self.match_tried[pid] = time.time()
         return res
@@ -8927,7 +8954,7 @@ def save_pin_state(pin):
     with pin.lock:
         data = {'saved': time.time(), 'leagues': pin.leagues, 'regular': pin.regular, 'special': pin.special,
                 'match_map': pin.match_map, 'fair': pin.fair, 'fair_parts': pin.fair_parts, 'fair_league': pin.fair_league,
-                'taken': pin.taken, 'pin_written': pin.pin_written}
+                'taken': pin.taken, 'taken_sc': pin.taken_sc, 'pin_written': pin.pin_written}
         blob = pickle.dumps(data)
     tmp = PIN_STATE.with_suffix('.tmp')
     tmp.write_bytes(blob)
@@ -8948,7 +8975,8 @@ def load_pin_state(pin, max_age=900):
     if time.time() - data.get('saved', 0) > max_age:
         return 0
     with pin.lock:
-        for k in ('leagues', 'regular', 'special', 'match_map', 'fair', 'fair_parts', 'fair_league', 'taken', 'pin_written'):
+        for k in ('leagues', 'regular', 'special', 'match_map', 'fair', 'fair_parts', 'fair_league', 'taken', 'taken_sc',
+                  'pin_written'):
             getattr(pin, k).update(data.get(k) or {})
         pin.pending |= set(pin.fair)           # основной цикл перенесёт их в окно, как только появится список матчей
     return len(pin.fair)
