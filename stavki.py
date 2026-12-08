@@ -32,7 +32,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.06-169"
+VERSION = "2026.12.08-170"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -311,6 +311,8 @@ def team_marks(t):
 
 
 def team_sim(a, b):
+    # -170: убрать «аль» из сравнения пробовали — на отчёте 08.12 из 16 потерянных пар 14 настоящих («Аль-Айн Абу-Даби» =
+    # «Аль-Айн»). Склейку чужого матча закрывает «один матч — одно событие» (DirectFeed.claim_match).
     a, b = norm_team(a), norm_team(b)
     if not a or not b:
         return 0.0
@@ -1298,6 +1300,8 @@ class DirectFeed:
 
     def match_to_oddsru(self, ev, matches):
         eid = ev['id']
+        self.ev_seen = getattr(self, 'ev_seen', {})
+        self.ev_seen[eid] = time.time()                 # -170: событие ещё есть у конторы (для claim_match)
         if eid in self.match_map and (self.match_map[eid] or time.time() - self.match_tried.get(eid, 0) < 600):
             return self.match_map[eid]
         best, best_s = None, 0
@@ -1309,10 +1313,32 @@ class DirectFeed:
             sc = (s1 + s2) / 2
             if min(s1, s2) >= 0.55 and sc > best_s:
                 best, best_s = m['id'], sc
-        res = best if best_s >= 0.72 else None
+        res = self.claim_match(eid, best, best_s) if best_s >= 0.72 else None
         self.match_map[eid] = res
         self.match_tried[eid] = time.time()
         return res
+
+    def claim_match(self, eid, mid, sc):
+        """-170 (диагностика 08.12: два события PARI — иорданское и катарское — привязались к одному матчу odds.ru, 70 ставок
+        с чужими ценами Pinnacle): матч odds.ru — только одному событию конторы, с лучшим сходством. Проигравшее событие
+        отвязывается (его счёт лайва больше не пишется в этот матч), равное или худшее — не привязывается."""
+        if not hasattr(self, 'claims'):
+            self.claims, self.claim_sc = {}, {}
+        old = self.claims.get(mid)
+        if old is not None and old != eid and self.claim_alive(old, mid):
+            if self.claim_sc.get(old, 0) >= sc:
+                self.claim_lost = getattr(self, 'claim_lost', 0) + 1
+                return None
+            self.match_map[old] = None                 # отвязать проигравшее событие
+            self.match_tried[old] = time.time()
+            self.claim_lost = getattr(self, 'claim_lost', 0) + 1
+        self.claims[mid], self.claim_sc[eid] = eid, sc
+        return mid
+
+    def claim_alive(self, old, mid):
+        """событие old держит матч mid: оно к нему привязано и контора показывала его последние 10 мин
+        (событие заменили новым — матч переходит к новому, даже если сходство названий хуже)"""
+        return self.match_map.get(old) == mid and time.time() - getattr(self, 'ev_seen', {}).get(old, 0) < 600
 
 
 SOFA_API = 'https://www.sofascore.com/api/v1'
@@ -2694,6 +2720,8 @@ class WinlineFeed:
         return ev['_wl']['url']
 
     match_to_oddsru = DirectFeed.match_to_oddsru
+    claim_match = DirectFeed.claim_match                # -170
+    claim_alive = DirectFeed.claim_alive
 
 
 # -97, пункт 2 (владелец 22.11: «давай подключим» Олимп вместо Фонбета): цены Олимпа с его сайта — ПОКА ТОЛЬКО В ЖУРНАЛ
@@ -2868,6 +2896,8 @@ class OlimpFeed:
     Интерфейс как у DirectFeed (для direct_values_for). Капча на странице — стоп навсегда (обходить не делаем)."""
     name = 'Олимп'
     SITE = 'https://www.olimp.bet/line/football-100'
+    claim_match = DirectFeed.claim_match                # -170: матч odds.ru — одному событию Олимпа
+    claim_alive = DirectFeed.claim_alive
     SAMPLES = 0             # -151: сколько полных ответов platform-api класть в отчёт (0 — не класть)
     API = 'https://www.olimp.bet/platform-api/'      # -152: новый сайт (с 30.11); старый /api/v4/0/line/ отдаёт страницу
 
@@ -3295,18 +3325,24 @@ class OlimpFeed:
             return None
     def match_to_oddsru(self, ev, matches):
         eid = ev['id']
+        self.ev_seen = getattr(self, 'ev_seen', {})
+        self.ev_seen[eid] = time.time()                 # -170: событие ещё есть у конторы (для claim_match)
         if eid in self.match_map and (self.match_map[eid] or time.time() - self.match_tried.get(eid, 0) < 600):
             return self.match_map[eid]
         res = DirectFeed.match_to_oddsru(self, ev, matches)
         if res is None and ev.get('en'):          # русские названия не сошлись — английские (из названия Олимпа)
             best, best_s = None, 0
+            cl = getattr(self, 'claims', {})
             for m in matches.values():
                 if not m.get('home_en') or abs(m['start'] - ev['startTime']) > 20 * 60:
                     continue
+                own = cl.get(m['id'])
+                if own not in (None, eid) and self.claim_alive(own, m['id']):
+                    continue                      # -170: матч уже за другим событием Олимпа (по русским названиям)
                 s1, s2 = en_sim(ev['en'][0], m['home_en']), en_sim(ev['en'][1], m['away_en'])
                 if min(s1, s2) >= 0.6 and (s1 + s2) / 2 > best_s:
                     best, best_s = m['id'], (s1 + s2) / 2
-            res = best if best_s >= 0.7 else None
+            res = self.claim_match(eid, best, best_s) if best_s >= 0.7 else None      # -170: один к одному
             self.match_map[eid] = res
         return res
 
@@ -6153,6 +6189,10 @@ class Collector:
             if mid and self.bk_known.get(eid) != mid:
                 self.con.execute('INSERT OR REPLACE INTO bk_events VALUES (?,?)', (eid, mid))
                 self.bk_known[eid] = mid
+            elif not mid and eid in self.bk_known:
+                # -170: событие отвязано (матч достался другому событию конторы) — его счёт больше не пишется в чужой матч
+                self.con.execute('DELETE FROM bk_events WHERE event_id=?', (eid,))
+                del self.bk_known[eid]
         corners = {e['parentId']: e['id'] for e in f.events.values()
                    if e.get('parentId') and e.get('name') == 'угловые'}
         # -128: матчи с открытой ставкой на угловые (любой способ и контора) — для них угловые ищутся и запросом табло матча
