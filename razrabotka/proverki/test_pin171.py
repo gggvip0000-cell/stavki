@@ -14,6 +14,7 @@ assert S.en_sim('Maccabi Tel Aviv', 'maccabi-petah-tikva') < 0.6
 assert S.en_sim('Independiente Medellin', 'independiente-santa-fe') < 0.6
 assert S.en_sim('Hapoel Tel Aviv', 'maccabi-tel-aviv') == 0 and S.en_sim('Maccabi Haifa', 'hapoel-haifa') == 0
 assert S.en_sim('Ironi Kiryat Shmona', 'hapoel-ironi-kiryat-shmona') >= 0.9
+assert S.en_sim('Ironi Kiryat Shmona', 'hapoel-kiryat-shmona') >= 0.9    # -175: ironi не «соперник» hapoel
 for a, b in (('Hapoel Beer Sheva', 'hapoel-beer-sheva'), ('Maccabi Haifa', 'maccabi-haifa'), ('Bnei Sakhnin', 'bnei-sakhnin'),
              ('Universidad de Chile', 'universidad-de-chile'), ('Independiente', 'independiente-avellaneda')):
     assert S.en_sim(a, b) >= 0.9, (a, b, S.en_sim(a, b))
@@ -54,6 +55,13 @@ P.ingest(50, mu, mk, M2)
 keys = set(P.fair.get(7, {}))
 assert keys == {('total', 2.5)}, keys                    # линии чужого матча нет
 assert P.taken[7] == 2 and P.match_map[1] is None
+assert 7 not in P.removed                                   # -175: новая цена не удаляется следом (pin_apply)
+# 4б) -175: перехватчик без пригодных рынков в той же лиге — опрос не падает
+P = S.PinnacleFeed()
+P.ingest(50, mu, [tot(1, 1.5, -300)], M2)                   # сначала только чужой
+assert P.taken[7] == 1 and ('total', 1.5) in P.fair[7]
+P.ingest(50, mu, [tot(1, 1.5, -300), {'matchupId': 2, 'type': 'moneyline', 'period': 0, 'status': 'open', 'prices': []}], M2)
+assert P.taken[7] == 2 and 7 not in P.fair
 # 5) сохранение перед перезапуском хранит и сходство
 S.PIN_STATE = pathlib.Path(tempfile.mkdtemp()) / 'pin_state.pkl'
 S.save_pin_state(P)

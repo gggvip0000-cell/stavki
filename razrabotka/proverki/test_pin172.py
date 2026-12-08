@@ -102,4 +102,15 @@ for odds_ts, want in ((now - 60, []), (now - 2, [9])):       # контора: 6
     c.pin = Pin()
     c.direct_values_for(F(odds_ts))
     assert c.pin.hurried == want, (odds_ts - now, c.pin.hurried)
+# 5) -175: PARI — время изменения цены не сбивается полной перезагрузкой линии без изменений; подсобытие (угловые) учитывается
+d = S.DirectFeed.__new__(S.DirectFeed)
+d.sports, d.events, d.factors, d.touched, d.miscs, d.lei, d.version = {}, {}, {}, {}, {}, {}, 0
+d.merge({'customFactors': [{'e': 5, 'factors': [{'f': 921, 'v': 2.0}]}]})
+t1 = d.touched[5]
+T[0] += 300
+d.merge({'customFactors': [{'e': 5, 'factors': [{'f': 921, 'v': 2.0}]}]})     # та же цена
+assert d.touched[5] == t1
+d.merge({'customFactors': [{'e': 5, 'factors': [{'f': 921, 'v': 2.1}]}]})
+assert d.touched[5] == T[0]
+assert S.pin_fresh_ok({'bookmaker': 'Винлайн', 'pin_age': 20, 'pin_lag': 999})   # у Винлайна — только возраст
 print('ВСЁ ОК')

@@ -20,10 +20,14 @@ def bet(pid, mid, start, status, early, outcome='Меньше 9.5'):
 bet(1, 11, NOW - 3 * 86400, 'проигрыш', 1)             # досрочный, итога нет 3 дня — «нет данных»
 bet(2, 12, NOW - 1 * 86400, 'проигрыш', 1)             # досрочный, сутки — ждём итог
 bet(3, 13, NOW - 3 * 86400, 'проигрыш', 0)             # обычный расчёт — не трогать
+bet(4, 14, NOW - 3 * 86400, 'проигрыш', 1)             # -175: матч отмечен «не состоялся» — возврат, а не «нет данных»
+con.execute("INSERT INTO manual_scores (match_id, part, h, a, ts) VALUES (14, 'x', 0, 0, ?)", (NOW,))
 con.commit()
 c.settle_paper()
 st = dict(con.execute('SELECT id, status FROM paper2').fetchall())
-assert st == {1: 'нет данных', 2: 'проигрыш', 3: 'проигрыш'}, st
+assert st == {1: 'нет данных', 2: 'проигрыш', 3: 'проигрыш', 4: 'возврат'}, st
+c.settle_paper()
+assert con.execute('SELECT status FROM paper2 WHERE id=4').fetchone()[0] == 'возврат'
 assert con.execute('SELECT profit FROM paper2 WHERE id=1').fetchone()[0] is None
 
 

@@ -34,6 +34,15 @@ assert f.match_to_oddsru(OLD, M) == 4801720
 assert f.match_to_oddsru(NEW, M) is None                   # старое живо — новое с худшим сходством не берёт
 T[0] += 700                                                # старое 10 мин не появлялось
 assert f.match_to_oddsru(NEW, M) == 4801720
+# 3б) -175: прежнее событие пропало (не показывается 10 мин), матч взял другой — прежнее отвязано; вернулось — не отбирает
+f = feed(S.DirectFeed)
+assert f.match_to_oddsru(QAT, M) == 4801720
+T[0] += 700
+assert f.match_to_oddsru(JOR, M) == 4801720 and f.match_map[QAT['id']] is None
+assert f.match_to_oddsru(QAT, M) is None or f.match_map[JOR['id']] is None    # двойной привязки нет
+assert sum(1 for v in f.match_map.values() if v == 4801720) == 1, f.match_map
+T[0] += 700
+assert f.match_to_oddsru(QAT, M) == 4801720 and f.match_map[JOR['id']] is None   # своё (1.0) забирает обратно
 # 4) разные матчи в одно время не мешают друг другу
 M2 = dict(M); M2[5] = {'id': 5, 'start': T[0] + 3600, 'home': 'Спартак', 'away': 'Зенит'}
 f = feed(S.DirectFeed)

@@ -63,4 +63,25 @@ con.execute("UPDATE paper2 SET status='выигрыш', res_h=3, res_a=2 WHERE m
 c.corner_fixed = False
 c.settle_paper()                                           # второй раз пересчёт не идёт
 assert con.execute('SELECT status FROM paper2 WHERE match_id=3').fetchone()[0] == 'выигрыш'
+# 4) -175: пересчёт открывает только угловые, CLV и время расчёта не стираются (цен Pinnacle старше 4 дней уже нет)
+live(6, START + 118 * 60, START + 106 * 60, corners=(3, 2))
+con.execute("INSERT INTO ext_scores (match_id, src, done, ft1, ft2, c1, c2, tries, last_try) VALUES (6,'fotmob',1,1,0,6,5,1,0)")
+bet(6, status='выигрыш', res=(3, 2))
+con.execute("UPDATE paper2 SET clv=0.07, closing_fair=1.77, settled=111 WHERE match_id=6")
+con.execute('INSERT INTO paper2 (created, match_id, title, league, start_ts, strategy, event, src, bookmaker, market_name, outcome,'
+            " line, odds, fair, ev, rel, pin_age, fam, status, profit, res_h, res_a, clv, settled) VALUES"
+            " (?,6,'матч','лига',?,'У','total','сайт','Олимп','Тотал','Больше 0.5',0.5,1.5,1.4,0.07,0.1,5,'total','выигрыш',0.5,1,0,0.081,111)",
+            (START - 3600, START))
+con.execute("DELETE FROM fixes"); con.commit()
+c.corner_fixed = False
+c.settle_paper()
+rows = {f: (st, clv, sett, h) for f, st, clv, sett, h in con.execute('SELECT fam, status, clv, settled, res_h FROM paper2 WHERE match_id=6')}
+assert rows['c_total'] == ('проигрыш', 0.07, 111, 6), rows        # пересчитана, CLV и время расчёта прежние
+assert rows['total'] == ('выигрыш', 0.081, 111, 1), rows          # ставка не на угловые не тронута
+# 5) -175: после свистка матч висит в лайве с «ИТОГ» — угловые, видимые до свистка, не считаются застывшими
+con.execute('INSERT OR REPLACE INTO bk_scores (match_id, part, s1, s2, comment, ts, fin_ts) VALUES (8,?,1,0,?,?,?)',
+            ('ft', '(1-0 0-0) ИТОГ', START + 125 * 60, START + 112 * 60))
+con.execute('INSERT OR REPLACE INTO bk_scores (match_id, part, s1, s2, comment, ts) VALUES (8,?,7,3,?,?)', ('c', '', START + 112 * 60))
+con.execute('INSERT OR REPLACE INTO results VALUES (8,1,0,0)'); con.commit()
+assert not c.corners_frozen(8) and c.bk_result(8, START)['hc'] == 7
 print('ВСЁ ОК')
