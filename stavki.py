@@ -5693,9 +5693,11 @@ class Collector:
                 if not pos or getattr(self, 'last_events', 0) < r['start'] - self.cfg['hours_ahead'] * 3600 + 60:
                     return True
                 self.pin.match_tried[pid] = 0
-                found = bool(self.pin.map_match(pid, pos))
+                got = self.pin.map_match(pid, pos)
+                found = bool(got) and got[0] > 0           # запомненный −pid — не матч odds.ru
         f.match_tried[e['id']] = 0                         # и событие конторы — сразу, чтобы обе стороны встали на матч odds.ru
-        found = bool(f.match_to_oddsru(e, pos)) or found
+        got = f.match_to_oddsru(e, pos)
+        found = bool(got) and got > 0 or found
         if found:
             self.synth_stat['in_oddsru'] = self.synth_stat.get('in_oddsru', 0) + 1
         return found
@@ -8421,6 +8423,8 @@ def synth_dups(found, synth):
             continue
         for sid, sm in synth.items():
             if abs(sm['start'] - m['start']) > SYNTH_DT or not sm.get('home_en'):
+                continue
+            if is_women(m.get('league')) != is_women(sm.get('league')):     # женский — только с женским
                 continue
             a, b = no_w(m['home_en']), no_w(m['away_en'])
             h, w = no_w(sm['home_en']), no_w(sm['away_en'])
