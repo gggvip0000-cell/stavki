@@ -33,7 +33,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.10-177"
+VERSION = "2026.12.10-178"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -404,6 +404,13 @@ PIN_FRESH_SEC = 30
 
 UNIVERSE_SLICE = 1.0       # -176: замер матчей суток — не больше 1 с за круг программы (круг 30–60 с), остальное — в следующих
 UNIVERSE_EVERY = 1800      # -176: замер матчей суток (Pinnacle/конторы против списка odds.ru) — раз в 30 мин
+# -178 (владелец 10.12 «да»: брать и матчи Pinnacle, которых нет в списке odds.ru): названия у Pinnacle английские, у контор русские,
+# а сверка «русское против английского» по звучанию на записях (1586 матчей) при отсеве чужих (≤1 ложный) находит лишь 67% своих.
+# Шаг 1 — разведка: отдают ли PARI (lang=en) и Олимп (locale=en) ту же линию по-английски; раз в час, первый раз через 12 мин после
+# запуска; и в замере матчей суток — насколько английские названия контор сходятся с Pinnacle (свои пары и чужие). Только запись.
+EN_RECON_EVERY = 3600
+EN_RECON_BOOKS = ('PARI', 'Олимп')
+EN_TH = (0.5, 0.6, 0.7, 0.8, 0.9)
 BK_CORNER_TOL = 120        # -173: угловые лайва — не раньше чем за 2 мин до последнего показа счёта матча
 # -175: у Олимпа odds_ts — время снятия цены опросом, у Винлайна — время запуска потока (поток шлёт цену сам): для них
 # «Pinnacle после изменения цены конторы» не проверить, свежесть — только по возрасту цены Pinnacle, pin_lag не пишется у Винлайна
@@ -1278,6 +1285,15 @@ class DirectFeed:
                     root = pe['parentId']
                 kids.setdefault(root, []).append((e['id'], FB_PARTS[e['name']]))
         self.kids = kids
+
+    def en_names_fetch(self):
+        """-178: та же линия по-английски → {id события: (хозяева, гости)} для событий, которые уже есть в линии"""
+        j = self.fetch(f"/events/list?lang=en&version=0&scopeMarket={self.book['scope']}")
+        out = {}
+        for e in (j.get('events') or []):
+            if isinstance(e, dict) and e.get('id') in self.events and e.get('team1') and e.get('team2'):
+                out[e['id']] = (e['team1'], e['team2'])
+        return out
 
     def event_detail(self, eid):
         """-128: тот же запрос, которым страница матча на сайте PARI получает табло матча (разведка -127, отчёт 25.11
@@ -3208,6 +3224,21 @@ class OlimpFeed:
         self.bad_streak = 0
         return t
 
+    def en_names_fetch(self):
+        """-178: вся линия по-английски (locale=en) → {id события: (хозяева, гости)} для событий, которые уже есть в линии"""
+        # не через get(): у того при ответе «не данными» — счётчик сбоев, запасные адреса и переоткрытие сайта (это для основной линии)
+        r = self.page.evaluate(PAGE_FETCH_JS, self.API + self.line_url(locale='en')) or {}
+        if r.get('s') != 200:
+            raise RuntimeError(f"Олимп ответил {r.get('s')}: {str(r.get('t'))[:80]}")
+        d = json.loads(r.get('t') or '')
+        out = {}
+        for e in (d.get('items') or []):
+            eid = str(e.get('id'))
+            h, a = ol2_teams(e)
+            if eid in self.ev and h and a and h.get('name') and a.get('name'):
+                out[eid] = (h['name'], a['name'])
+        return out
+
     def take(self, evs, now):
         """-152: события новой линии (platform-api) — основное событие в ev, его «Угловые» (связанное событие STATISTICS) — в kid"""
         for e in evs:
@@ -3222,9 +3253,9 @@ class OlimpFeed:
                     self.cev[str(le['eventId'])] = dict(le, _start=ol2_ts(e), _tid=str((e.get('tournament') or {})
                                                                                        .get('id') or ''))
 
-    def line_url(self, tids=None):
+    def line_url(self, tids=None, locale='ru'):
         now = datetime.datetime.now(MSK).replace(second=0, microsecond=0)
-        q = ('v2/events?locale=ru&sport-ids=100&include-subsports=true&statuses=SUSPENDED%2CTRADING%2CPLANNING%2COPEN'
+        q = (f'v2/events?locale={locale}&sport-ids=100&include-subsports=true&statuses=SUSPENDED%2CTRADING%2CPLANNING%2COPEN'
              '&live=false&scheduled-from=' + urllib.parse.quote(now.isoformat(timespec='minutes'), safe='')
              + '&has-line-outcomes=true&kinds=GENERAL&sort=scheduledAt.asc&page-size=2000')
         if tids:
@@ -5546,6 +5577,35 @@ class Collector:
         with STATE.lock:
             STATE.universe = u                        # только в отчёт: в /api/state (раз в 3 с каждому окну) не нужен
 
+    def en_names_step(self):
+        """-178: раз в час (`EN_RECON_EVERY`) PARI и Олимп отдают линию по-английски → feed.en_names (для замера матчей суток),
+        что получилось — feed.en_stat (в отчёт, `universe.en_recon`). Сопоставление и ставки не меняет."""
+        now = time.time()
+        if getattr(self, 'en_ts', None) is None:
+            self.en_ts = now - EN_RECON_EVERY + 480       # первый раз — через 8 мин после запуска: до первого замера суток (10 мин)
+        if now - self.en_ts < EN_RECON_EVERY:
+            return
+        self.en_ts = now
+        for f in self.feeds:
+            if (f.name not in EN_RECON_BOOKS or not hasattr(f, 'en_names_fetch') or not getattr(f, 'page', None)
+                    or getattr(f, 'blocked', False)):
+                continue
+            STATE.loop_beat = time.time()
+            t0 = time.time()
+            st = {'ts': now_str()}
+            try:
+                names = f.en_names_fetch()
+                f.en_names = names
+                fl = f.football()
+                both = [e for e in fl if e['id'] in names]
+                st.update(ok=True, n=len(names), football=len(fl), with_en=len(both),
+                          same_as_ru=sum(1 for e in both if (e.get('team1'), e.get('team2')) == tuple(names[e['id']])),
+                          sample=[[e.get('team1'), e.get('team2')] + list(names[e['id']]) for e in both[:12]])
+            except Exception as e:
+                st.update(ok=False, err=(str(e).splitlines() or [type(e).__name__])[0][:200])
+            st['sec'] = round(time.time() - t0, 1)
+            f.en_stat = st
+
     def load_step(self):
         """-153: сколько ест каждая вкладка программы (раз в 10 мин) → status.load (в отчёт): память скриптов страницы (МБ),
         число элементов страницы и доля одного ядра процессора за прошедшие 10 мин; всё вместе — по процессам браузера."""
@@ -7452,6 +7512,10 @@ class Collector:
                         self.universe_step()                # -176
                     except Exception as e:
                         log('замер матчей суток: ' + str(e).splitlines()[0][:120])
+                    try:
+                        self.en_names_step()                # -178
+                    except Exception as e:
+                        log('английские названия контор: ' + str(e).splitlines()[0][:120])
                     if getattr(self, 'recon_ts', None) is None:
                         self.recon_ts = time.time() - 1500          # первая разведка видов спорта — через 5 мин после запуска
                     if time.time() - self.recon_ts > 1800:
@@ -8056,11 +8120,13 @@ def universe_iter(pin, feeds, matches, now=None, hours=24):
     mapped = [pid for pid, _ in reg if pin.match_map.get(pid)]
     out['pinnacle'] = {'n': len(reg), 'mapped': len(mapped), 'not_tried': sum(1 for pid, _ in reg if pid not in pin.match_map)}
     evs = []
+    fls = {}
     for f in feeds:
         try:
             fl = [e for e in f.football() if now < (e.get('startTime') or 0) <= end]
         except Exception:
             continue
+        fls[f.name] = fl
         mm = getattr(f, 'match_map', {})
         out[f.name] = {'n': len(fl), 'mapped': sum(1 for e in fl if mm.get(e['id']))}
         if f.name in ('Олимп', 'PARI'):
@@ -8093,12 +8159,103 @@ def universe_iter(pin, feeds, matches, now=None, hours=24):
             if len(samples) < 15:
                 samples.append([lname, r['home'], r['away'], datetime.datetime.fromtimestamp(r['start'], MSK).strftime('%d.%m %H:%M'),
                                 sorted(hit)])
+    try:
+        yield from en_match_measure(pin, feeds, fls, reg, out)
+    except Exception as e:                  # -178: только запись — ошибка этого замера не губит замер матчей суток
+        out['en_recon'] = {'error': (str(e).splitlines() or [type(e).__name__])[0][:200]}
     out['unmapped'] = {'n': len(reg) - len(mapped), 'like_bk': dict(near),
                        'like_any': sum(lg_bk.values()),
                        'leagues': [[k, n, lg_bk.get(k, 0)] for k, n in lg_cnt.most_common(25)], 'samples': samples}
     out['cols'] = ('leagues: лига Pinnacle, матчей без пары в odds.ru, из них похоже есть у Олимпа/PARI (оценка сверху: одно общее'
                    ' слово названия, например город, даёт сходство 0.9); sec — сколько секунд круга программы занял замер, passes — за сколько кругов')
     return out
+
+
+def en_pair_sim(nm, r, orient=False):
+    """-178: сходство английских названий события конторы (хозяева, гости) с матчем Pinnacle: (меньшая из двух команд, средняя)
+    в лучшей ориентации (хозяева у конторы и у Pinnacle бывают наоборот); orient — третьим: True, если лучшая — наоборот"""
+    best = (0.0, 0.0, False)
+    for rev, (h, a) in ((False, (r['home'], r['away'])), (True, (r['away'], r['home']))):
+        s1, s2 = en_sim(nm[0], h), en_sim(nm[1], a)
+        best = max(best, (min(s1, s2), (s1 + s2) / 2, rev), key=lambda x: x[:2])
+    return best if orient else best[:2]
+
+
+def en_match_measure(pin, feeds, fls, reg, out):
+    """-178 (только запись, в замер матчей суток): у контор, отдавших линию по-английски (`en_names_step`), — свои пары (событие
+    конторы и матч Pinnacle сопоставлены с одним матчем odds.ru) против чужих (другие матчи Pinnacle ±20 мин): при каком пороге
+    сходства `en_sim` свои находятся, а чужие нет; разница времени начала; и сколько матчей Pinnacle без пары в odds.ru
+    нашлось бы у конторы по английским названиям (обе команды ≥0.7, единственный такой матч ±20 мин)."""
+    pin_of = {}
+    for pid, mm in list(pin.match_map.items()):
+        if mm:
+            pin_of[mm[0]] = pid
+    regs = sorted((r['start'], pid, r) for pid, r in reg)
+    starts = [x[0] for x in regs]
+    res = {}
+    for f in feeds:
+        names = getattr(f, 'en_names', None) or {}
+        st = getattr(f, 'en_stat', None)
+        if st is None:
+            continue
+        d = {'recon': st}
+        res[f.name] = d
+        if not names:
+            continue
+        mm = getattr(f, 'match_map', {})
+        tr, fa = [0] * len(EN_TH), [0] * len(EN_TH)
+        n, dts, lows, tops, uniq, ori = 0, collections.Counter(), [], [], 0, collections.Counter()
+        new_hits, new_samples = 0, []
+        for e in fls.get(f.name, []):
+            nm = names.get(e['id'])
+            if not nm:
+                continue
+            yield
+            pid = pin_of.get(mm.get(e['id'])) if mm.get(e['id']) else None
+            i = bisect.bisect_left(starts, e['startTime'] - 1200)
+            others = []
+            while i < len(regs) and regs[i][0] <= e['startTime'] + 1200:
+                others.append(regs[i])
+                i += 1
+            if pid is not None and pid in pin.regular:          # своя пара (через матч odds.ru)
+                r = pin.regular[pid]
+                n += 1
+                s_true = en_pair_sim(nm, r, orient=True)
+                # ориентация: team1 конторы — хозяева odds.ru; у Pinnacle swapped — его хозяева = гости odds.ru
+                if s_true[0] >= 0.5:
+                    ori['ok' if s_true[2] == bool(pin.match_map[pid][1]) else 'bad'] += 1
+                dt = abs(e['startTime'] - r['start'])
+                dts['0' if dt < 60 else '≤5 мин' if dt <= 300 else '≤20 мин' if dt <= 1200 else '>20 мин'] += 1
+                s_false = max([en_pair_sim(nm, r2) for _, p2, r2 in others if p2 != pid] or [(0.0, 0.0)])
+                for k, th in enumerate(EN_TH):
+                    tr[k] += s_true[0] >= th
+                    fa[k] += s_false[0] >= th
+                uniq += s_true[0] >= 0.7 and s_false[0] < 0.7
+                lows.append([round(s_true[0], 2), nm[0], nm[1], r['home'], r['away']])
+                if s_false[0] >= 0.5:
+                    p2 = max(((en_pair_sim(nm, r2), r2) for _, q, r2 in others if q != pid), key=lambda x: x[0])[1]
+                    tops.append([round(s_false[0], 2), nm[0], nm[1], p2['home'], p2['away']])
+            elif not mm.get(e['id']):                          # событие без матча odds.ru — нашёлся бы матч Pinnacle без пары?
+                hits = [(en_pair_sim(nm, r2), r2) for _, p2, r2 in others if not pin.match_map.get(p2)]
+                good = [x for x in hits if x[0][0] >= 0.7]
+                if len(good) == 1:
+                    new_hits += 1
+                    if len(new_samples) < 10:
+                        r2 = good[0][1]
+                        new_samples.append([round(good[0][0][0], 2), e.get('team1'), e.get('team2'), nm[0], nm[1],
+                                            r2['home'], r2['away']])
+        d.update(pairs=n, th=list(EN_TH), true_ok=tr, false_any=fa, unique_07=uniq, start_diff=dict(dts), orient=dict(ori),
+                 true_low=sorted(lows)[:10], false_top=sorted(tops, reverse=True)[:10],
+                 new_unique_07=new_hits, new_samples=new_samples)
+    out['en_recon'] = res
+    out['en_cols'] = ('pairs — свои пары (событие конторы и матч Pinnacle сопоставлены с одним матчем odds.ru); при пороге th: true_ok —'
+                      ' сколько своих пар сходятся (обе команды ≥ th), false_any — у скольких есть чужой матч Pinnacle ±20 мин с таким же'
+                      ' сходством; unique_07 — своя ≥0.7 и ни одной чужой ≥0.7; start_diff — разница начала у своих пар; new_unique_07 —'
+                      ' событий конторы без матча odds.ru, у которых ровно один матч Pinnacle без пары с обеими командами ≥0.7 (не проверено, что на'
+                      ' тот же матч не претендует другое событие); orient — хозяева по названиям совпали с известными (ok) или нет (bad).'
+                      ' Оговорки: свои пары — лёгкие (их уже сопоставили обе стороны), в мелких лигах сходство ниже; чужие меряются от'
+                      ' события конторы к матчам Pinnacle — в обратную сторону (матч Pinnacle → 250–400 событий PARI) ложных больше;'
+                      ' recon.same_as_ru > 0 и русские имена в sample — контора не отдала английский, цифры замера тогда ни о чём')
 
 
 def lat_key(name):
