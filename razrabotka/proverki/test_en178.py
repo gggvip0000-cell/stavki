@@ -24,11 +24,28 @@ o = S.OlimpFeed.__new__(S.OlimpFeed)
 o.ev = {'5': {}, '6': {}}
 assert 'locale=ru' in o.line_url() and 'locale=en' in o.line_url(locale='en') and 'locale=ru' not in o.line_url(locale='en')
 got = []
-o.get = lambda path: got.append(path) or json.dumps({'items': [
+o.API = 'https://olimp.bet/platform-api/'
+o.get = lambda path: 1 / 0                           # общий get() с его счётчиком сбоев не используется
+
+
+class Page:
+    def __init__(self, ans):
+        self.ans = ans
+
+    def evaluate(self, js, url):
+        got.append(url)
+        return self.ans
+o.page = Page({'s': 200, 't': json.dumps({'items': [
     {'id': 5, 'competitors': [{'id': 2, 'name': 'Away FC'}, {'id': 1, 'name': 'Home FC'}], 'homeCompetitorIds': [1]},
-    {'id': 7, 'competitors': [{'id': 1, 'name': 'X'}, {'id': 2, 'name': 'Y'}], 'homeCompetitorIds': [1]}]})
+    {'id': 7, 'competitors': [{'id': 1, 'name': 'X'}, {'id': 2, 'name': 'Y'}], 'homeCompetitorIds': [1]}]})})
 assert o.en_names_fetch() == {'5': ('Home FC', 'Away FC')}
-assert 'locale=en' in got[0]
+assert got[0].startswith(o.API) and 'locale=en' in got[0]
+o.page = Page({'s': 404, 't': 'нет'})
+try:
+    o.en_names_fetch()
+    raise SystemExit('404 — должна быть ошибка')
+except RuntimeError as e:
+    assert '404' in str(e)
 
 
 # --- en_names_step: первый раз через 12 мин, потом раз в час; ошибка одной конторы не мешает другой
@@ -56,7 +73,10 @@ c.en_names_step()
 assert not hasattr(pari, 'en_stat')                  # рано
 T = [NOW]
 S.time.time = lambda: T[0]
-T[0] = NOW + 12 * 60 + 1
+T[0] = NOW + 7 * 60
+c.en_names_step()
+assert not hasattr(pari, 'en_stat')                  # 7 мин — рано
+T[0] = NOW + 8 * 60 + 1
 c.en_names_step()
 assert pari.en_stat['ok'] and pari.en_stat['n'] == 1 and pari.en_stat['football'] == 2 and pari.en_stat['with_en'] == 1
 assert pari.en_stat['sample'] == [['Спартак Москва', 'ЦСКА Москва', 'Spartak Moscow', 'CSKA Moscow']], pari.en_stat
@@ -87,8 +107,10 @@ pin.regular = {1: {'home': 'Spartak Moscow', 'away': 'CSKA Moscow', 'start': NOW
                2: {'home': 'Spartak Kostroma', 'away': 'CSKA Sofia', 'start': NOW + 3900, 'league': 7},  # чужой: по общему слову
                3: {'home': 'Rubin Kazan', 'away': 'Krylia Sovetov', 'start': NOW + 3600, 'league': 7},   # нет в odds.ru
                4: {'home': 'Zenit St Petersburg', 'away': 'Rostov', 'start': NOW + 5 * 3600, 'league': 7},  # своя, начало +5 мин
-               5: {'home': 'Akhmat Grozny', 'away': 'Sochi', 'start': NOW + 3600, 'league': 7}}          # нет в odds.ru, не похож
-pin.match_map = {1: (55, False), 2: (56, False), 3: None, 4: (57, True), 5: None}
+               5: {'home': 'Akhmat Grozny', 'away': 'Sochi', 'start': NOW + 3600, 'league': 7},          # нет в odds.ru, не похож
+               7: {'home': 'Spartak Moscow', 'away': 'CSKA Moscow', 'start': NOW + 3600 + 1500, 'league': 7},  # копия через 25 мин — вне окна
+               8: {'home': 'Spartak Moscow', 'away': 'Torpedo Moscow', 'start': NOW + 3600, 'league': 7}}  # хозяин 1.0, гость слаб: min, не среднее
+pin.match_map = {1: (55, False), 2: (56, False), 3: None, 4: (57, True), 5: None, 7: None, 8: (60, False)}
 pin.leagues = {7: {'name': 'Russia - Premier League'}}
 
 
@@ -118,19 +140,33 @@ assert e['true_ok'] == [2, 2, 2, 2, 2], e['true_ok']          # обе свои 
 assert e['false_any'] == [1, 1, 1, 0, 0], e['false_any']     # чужой матч сходится на 0.75 по общим словам
 assert e['unique_07'] == 1, e                                # у Спартак—ЦСКА есть чужой ≥0.7
 assert e['start_diff'] == {'0': 1, '≤5 мин': 1}, e['start_diff']
+assert e['orient'] == {'ok': 2}, e['orient']         # Ростов—Зенит: у PARI наоборот, и у Pinnacle swapped — совпало
 assert e['new_unique_07'] == 1 and e['new_samples'][0][5:] == ['Rubin Kazan', 'Krylia Sovetov'], e
-assert e['false_top'][0][:1] == [0.75] and e['false_top'][0][3] == 'Spartak Kostroma', e['false_top']
+assert [x[0] for x in e['false_top']] == [0.75], e['false_top']        # чужой — один, самый похожий из двух (оба 0.75)
 # похожий — только один матч Pinnacle; два похожих — не «единственный»
 pin.regular[6] = {'home': 'Rubin Kazan', 'away': 'Krylia Sovetov', 'start': NOW + 3700, 'league': 7}
 pin.match_map[6] = None
 u = S.universe_measure(pin, [g, g2], matches, NOW)
 assert u['en_recon']['PARI']['new_unique_07'] == 0
-# сопоставленный с odds.ru матч Pinnacle — не кандидат для события без пары
+# сопоставленный с odds.ru матч Pinnacle — не кандидат для события без пары (второй похожий сопоставлен — остаётся один)
 pin.match_map[6] = (58, False)
+u = S.universe_measure(pin, [g, g2], matches, NOW)
+assert u['en_recon']['PARI']['new_unique_07'] == 1
 pin.match_map[3] = (59, False)
 u = S.universe_measure(pin, [g, g2], matches, NOW)
 assert u['en_recon']['PARI']['new_unique_07'] == 0
+# ориентация не та: Pinnacle считает хозяевами гостей odds.ru, а названия говорят обратное
+pin.match_map[4] = (57, False)
+u = S.universe_measure(pin, [g, g2], matches, NOW)
+assert u['en_recon']['PARI']['orient'] == {'ok': 1, 'bad': 1}, u['en_recon']['PARI']['orient']
+pin.match_map[4] = (57, True)
+# ошибка замера названий не губит замер матчей суток
+real = S.en_sim
+S.en_sim = lambda a, b: 1 / 0
+u = S.universe_measure(pin, [g, g2], matches, NOW)
+S.en_sim = real
+assert 'error' in u['en_recon'] and u['unmapped']['n'] >= 1 and u['pinnacle']['n'] == 8, u.get('en_recon')
 # без разведки вообще — пустой раздел, остальной замер как был
 u = S.universe_measure(pin, [G('PARI', g.evs, g.match_map, {}, stat=False)], matches, NOW)
-assert u['en_recon'] == {} and u['pinnacle']['n'] == 6 and 'unmapped' in u
+assert u['en_recon'] == {} and u['pinnacle']['n'] == 8 and 'unmapped' in u
 print('ok')
