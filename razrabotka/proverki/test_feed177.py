@@ -51,20 +51,33 @@ except Exception:
     pass
 assert all(f.started == 0 for f in c.feeds)
 c.ever_ok = True
-c.restart_browser()                                   # перезапуск: odds.ru не открылся, а конторы и Pinnacle — открыты
-assert all(f.started == 1 and f.page is not None for f in c.feeds), [f.started for f in c.feeds]
+c.restart_browser()                                   # перезапуск: odds.ru не открылся — конторы откроются по одной за круг
+assert all(f.started == 0 and f.need_start and f.page is None for f in c.feeds), [f.started for f in c.feeds]
 assert c.pin.started == 1
 assert 'odds.ru не открылся при перезапуске' in str(S.STATE.status.get('errors')), S.STATE.status.get('errors')
+c.poll_feeds()
+assert [f.started for f in c.feeds] == [1, 0]         # один сайт за круг
+c.poll_feeds()
+assert [f.started for f in c.feeds] == [1, 1] and all(f.page is not None and not f.need_start for f in c.feeds)
 # браузер перезапущен снаружи — старые вкладки контор мертвы; опрос видит «has been closed» и открывает сайт заново
 old = c.browser
-pages = [f.page for f in c.feeds]
 c.browser = c.pw.chromium.launch(headless=True)
 old.close()
+for f in c.feeds:
+    f.parked = True; f.fails = 2                      # облегчённая вкладка: «вернуть сайт» (unpark) на закрытой — нельзя
 c.poll_feeds()
-assert all(f.need_start and f.page is None for f in c.feeds), [(f.need_start, f.page) for f in c.feeds]
-c.poll_feeds()
+assert all(f.need_start and f.page is None and not f.parked for f in c.feeds), [(f.need_start, f.page) for f in c.feeds]
+assert not any(getattr(f, 'no_park', False) for f in c.feeds)
+c.poll_feeds(); c.poll_feeds()
 assert all(f.started == 2 and f.page is not None and not f.need_start for f in c.feeds), [f.started for f in c.feeds]
 c.poll_feeds()
-assert all(f.fails == 1 for f in c.feeds)             # дальше опрос идёт без ошибок
+assert all(f.fails == 3 for f in c.feeds)             # дальше опрос идёт без ошибок
+# закрылась снова сразу после открытия — не мгновенно, а через обычную отсрочку
+c.feeds[0].page.close()
+c.poll_feeds()
+f0 = c.feeds[0]
+assert f0.need_start and f0.start_try > 0
+c.poll_feeds()
+assert f0.started == 2                                # не открывали заново в тот же миг
 c.browser.close()
 print('ВСЁ ОК')

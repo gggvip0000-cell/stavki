@@ -5242,13 +5242,23 @@ class Collector:
             self.page.goto('https://odds.ru/football/', wait_until='domcontentloaded', timeout=90000)
             self.page.wait_for_timeout(5000)
             log('браузер открыт, odds.ru загружен')
+            clear_error('odds.ru открытие')
             park_feed(self, 'odds.ru')              # -153: облегчить вкладку odds.ru
         except Exception as e:
             if not getattr(self, 'ever_ok', False):
                 raise                               # первый запуск — как раньше (main решает, что делать)
             add_error('odds.ru не открылся при перезапуске браузера: ' + str(e).splitlines()[0][:120], 'odds.ru открытие')
-        for f in self.feeds:
-            self.feed_start(f)
+        if getattr(self, 'ever_ok', False):
+            # -177: перезапуск — сайты контор открывает poll_feeds по одному за круг (сайт ждём 30 с, а не 90): все подряд в этом
+            # же круге при плохой связи держали бы программу до 12 мин, и сторож зависания (-167) счёл бы её зависшей
+            for f in self.feeds:
+                f.page, f.need_start, f.start_try = None, not getattr(f, 'blocked', False), 0
+                f.start_fails = max(1, getattr(f, 'start_fails', 0))
+                f.parked = False
+        else:
+            for f in self.feeds:
+                self.feed_start(f)
+        STATE.loop_beat = time.time()
         self.start_pin()
 
     FEED_RETRY = 120        # -143: сайт конторы не открылся — следующая попытка через 2 мин
@@ -6300,10 +6310,14 @@ class Collector:
     def poll_feeds(self):
         self.poll_pin()
         now = time.time()
+        opened = False
         for f in self.feeds:
-            if (getattr(f, 'need_start', False) and self.browser is not None
-                    and now - getattr(f, 'start_try', 0) >= min(self.FEED_RETRY * 2 ** max(0, f.start_fails - 1), 600)):
-                self.feed_start(f)
+            if getattr(f, 'need_start', False):
+                if (not opened and self.browser is not None
+                        and now - getattr(f, 'start_try', 0) >= min(self.FEED_RETRY * 2 ** max(0, f.start_fails - 1), 600)):
+                    opened = True                   # -177: не больше одного сайта за круг (открытие — до 30–90 с)
+                    STATE.loop_beat = time.time()
+                    self.feed_start(f)
                 continue
             if f.page is None or now - f.last_poll < self.cfg.get('direct_poll_sec', 5):
                 continue
@@ -6319,8 +6333,12 @@ class Collector:
                         f.page.close()
                     except Exception:
                         pass
-                    f.page, f.need_start, f.start_try = None, True, 0
+                    # сразу — не чаще раза в FEED_RETRY (сайт открылся и снова закрылся — дальше обычная отсрочка)
+                    quick = now - getattr(f, 'closed_reopen', 0) >= self.FEED_RETRY
+                    f.closed_reopen = now if quick else getattr(f, 'closed_reopen', 0)
+                    f.page, f.need_start, f.start_try = None, not getattr(f, 'blocked', False), 0 if quick else now
                     f.start_fails = getattr(f, 'start_fails', 0)
+                    f.parked = False                # не «возвращать сайт» (unpark) на закрытой вкладке
                     log(f'{f.name}: вкладка закрыта — открываю сайт заново')
                 with STATE.lock:
                     STATE.status['feeds'].setdefault(f.name, {}).update(error=f.last_error, fails=f.fails,
