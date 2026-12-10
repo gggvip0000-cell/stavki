@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import gzip
 import io
+import bisect
 import collections
 import struct
 import zipfile
@@ -32,7 +33,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.08-175"
+VERSION = "2026.12.10-176"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -401,6 +402,7 @@ def chance_rel(odds, fair, p_win=None, p_push=0.0):
 PIN_FRESH_SEC = 30
 
 
+UNIVERSE_EVERY = 1800      # -176: замер матчей суток (Pinnacle/конторы против списка odds.ru) — раз в 30 мин
 BK_CORNER_TOL = 120        # -173: угловые лайва — не раньше чем за 2 мин до последнего показа счёта матча
 # -175: у Олимпа odds_ts — время снятия цены опросом, у Винлайна — время запуска потока (поток шлёт цену сам): для них
 # «Pinnacle после изменения цены конторы» не проверить, свежесть — только по возрасту цены Pinnacle, pin_lag не пишется у Винлайна
@@ -4473,6 +4475,12 @@ function watchChg(){}
 let ESEEN={},EDELTA={},ECHG={};
 function saveE(){lsSave('eseen_'+PVIEW,ESEEN)}
 const emon=(c,p)=>{const o={};if(!RES.includes(c))return o;o.done=p;if(c==='выигрыш')o.mw=p;if(c==='проигрыш')o.ml=p;return o};
+// -176 (этап 2 диагностики, владелец 10.12 «да»): ожидание по честной цене после налога и обычный разброс везения — в рублях,
+// на тех же рассчитанных ставках (купонах), что и «вышло», чтобы их можно было сравнить
+function expLine(e,what,onw){if(!e)return '';
+ if(!e.n)return '<div class="st">ожидание по честной цене появится, когда рассчитаются '+what+' с ценой закрытия Pinnacle</div>';
+ return '<div class="st">по честной цене ожидалось после налога: <b>'+sg(e.exp,' ₽')+'</b> · на тех же '+onw+' вышло после налога: <b>'+sg(e.fact,' ₽')+'</b> · обычный разброс везения: ±'+e.luck+' ₽'+
+  '<br><span class="mu">по '+e.n+' из '+e.of+' рассчитанных'+(e.n<e.of?' (у остальных нет цены закрытия Pinnacle — поэтому «вышло» здесь немного не совпадает со строкой «после налога» в таблице)':'')+'; разница меньше разброса — обычное везение или невезение</span></div>'}
 function trackExpr(v){let S=null;try{S=JSON.parse(localStorage.getItem('eseen_'+PVIEW)||'null')}catch(e){}
  const cur={};for(const c of v.coupons||[])cur[c.id]={c:c.cat,p:c.profit_rub||0};
  if(!S)S=JSON.parse(JSON.stringify(cur));
@@ -4547,6 +4555,7 @@ function renderExpr(p0,p){
  const hd=v.hold||{},cl=v.clv||{};
  h+='<div class="st">цены всех ног держались через 90 с: '+(hd.n?hd.ok+' из '+hd.n+' купонов ('+Math.round(100*hd.ok/hd.n)+'%)':'пока не проверено')+
     ' · кф ног лучше закрытия Pinnacle: '+(cl.n?(cl.mean>0?'+':'')+cl.mean+'% по '+cl.n+' ног':'пока нет рассчитанных ног')+'</div>';
+ h+=expLine(v.expect,'купоны','купонах');
  if(!v.n)h+='<div class="st">пока ни одного купона — купон собирается, когда у Олимпа одновременно есть '+(PVIEW==='ЭА'?'3 ставки из разных матчей с перевесом от 5%':'2 ставки из разных матчей с перевесом от 8%')+' и свежей ценой</div>';
  // -134 (владелец 26.11: «а это тогда не нужно ведь, я же открываю всё как раньше»): список купонов под таблицей убран —
  // купоны открываются по цифре таблицы (окно popExpr)
@@ -4619,6 +4628,7 @@ function renderPaper(p){
  const T=p.simple_total;if(T&&T.done)h+='<tr class="taxr"><td><span class="lg">после налога 13%</span><span class="sh">после налога</span></td><td colspan="9" class="taxn"><span class="lg">13% с каждого выигрыша, проигрыши не вычитаются</span><span class="sh">13% с выигрышей</span></td><td>'+sg(T.profit_tax_rub,'<span class="lg"> ₽</span>')+'</td></tr>';
  h+='</table>';
  if(EMPTY)h+='<div class="st">пока ни одной ставки'+(PVIEW==='У'?' — ставка записывается, когда у Олимпа свежая цена с перевесом выше налогового порога':(PVIEW==='Ф'?' — ставка записывается, когда у PARI или Винлайна цена с перевесом выше налогового порога':''))+'</div>';
+ if(!EMPTY)h+=expLine(((p0.views||{})[PVIEW]||{}).expect,'ставки','ставках');
  if(PVIEW==='У'){const hv=((p0.views||{})['У']||{}).hold;if(hv&&hv.n)h+='<div class="st">цена держалась через 90 с: '+hv.ok+' из '+hv.n+' ('+Math.round(100*hv.ok/hv.n)+'%)</div>'}
  if(p.nodata&&PVIEW===VMAIN)h+='<div class="st">ещё '+p.nodata+' не рассчитать: нигде не нашёлся счёт — в итог не входят</div>';
  if(setHTML(el,h+'</div>','paper'))fitTable(el);
@@ -5467,6 +5477,24 @@ class Collector:
                 [row['ts'], before, after, ', '.join(f'{k}: {v}' for k, v in res.items())[:300]]])[-48:])
         if res:
             log(f"вкладки зашли заново ({len(res)}): Chrome {before} → {after} МБ")
+
+    def universe_step(self):
+        """-176: раз в 30 мин (`UNIVERSE_EVERY`) — замер `universe_measure` → status.universe (последний и история 48 замеров)"""
+        now = time.time()
+        if now - getattr(self, 'uni_ts', 0) < UNIVERSE_EVERY:
+            return
+        self.uni_ts = now
+        u = universe_measure(self.pin, self.feeds, self.matches, now)
+        hist = getattr(self, 'uni_hist', [])
+        hist.append([u['ts'], u['oddsru'], u['pinnacle']['n'], u['pinnacle']['mapped'],
+                     (u.get('Олимп') or {}).get('n'), (u.get('Олимп') or {}).get('mapped'),
+                     (u.get('PARI') or {}).get('n'), (u.get('PARI') or {}).get('mapped'), u['unmapped']['like_any']])
+        self.uni_hist = hist[-48:]
+        u['hist_cols'] = ('время, odds.ru, Pinnacle всего, Pinnacle сопоставлено, Олимп всего, Олимп сопоставлено, PARI всего,'
+                          ' PARI сопоставлено, Pinnacle без пары в odds.ru, но похоже есть у Олимпа/PARI')
+        u['hist'] = self.uni_hist
+        with STATE.lock:
+            STATE.status['universe'] = u
 
     def load_step(self):
         """-153: сколько ест каждая вкладка программы (раз в 10 мин) → status.load (в отчёт): память скриптов страницы (МБ),
@@ -7353,6 +7381,10 @@ class Collector:
                         self.load_step()
                     except Exception as e:
                         log('нагрузка вкладок: ' + str(e).splitlines()[0][:120])
+                    try:
+                        self.universe_step()                # -176
+                    except Exception as e:
+                        log('замер матчей суток: ' + str(e).splitlines()[0][:120])
                     if getattr(self, 'recon_ts', None) is None:
                         self.recon_ts = time.time() - 1500          # первая разведка видов спорта — через 5 мин после запуска
                     if time.time() - self.recon_ts > 1800:
@@ -7563,6 +7595,55 @@ def leg_row(eid, i, l, live=None, links=None, lg_of=None):
             'early_at': l.get('early_at', ''), 'early_sc': l.get('early_sc'), 'void': bool(l.get('void'))}
 
 
+def expect_add(acc, stake, odds, p, clv_mult, fact):
+    """-176: одна рассчитанная ставка/купон в «ожидание по честной цене»: ожидание после налога = ставка·((1−налог)·CLV-множитель
+    − 1 + налог·шанс) (налог 13% с чистого выигрыша: выигрыш после налога = ставка·(1 + 0.87·(кф − 1))); везение — дисперсия
+    выплаты после налога (ставка·(1 + 0.87·(кф − 1)))²·p·(1 − p); fact — итог этой ставки в ₽ после налога"""
+    t = NDFL_RATE
+    acc['n'] += 1
+    acc['exp'] += stake * ((1 - t) * clv_mult - 1 + t * p)
+    acc['var'] += (stake * (1 + (1 - t) * (odds - 1))) ** 2 * p * (1 - p)
+    acc['fact'] += fact * (1 - t) if fact > 0 else fact
+
+
+def expect_out(acc, total):
+    return {'n': acc['n'], 'of': total, 'exp': round(acc['exp']), 'luck': round(math.sqrt(acc['var'])),
+            'fact': round(acc['fact'])}
+
+
+def expect_single(con, code, stake_rub):
+    """-176 (этап 2 диагностики 08.12, владелец 10.12 «да»): под таблицей видимого способа — «ожидалось по честной цене после
+    налога ± везение» на тех же рассчитанных ставках, у которых есть цена закрытия Pinnacle (CLV); шанс — на входе
+    (перевес / (кф − честная)), иначе 1/честная"""
+    acc = {'n': 0, 'exp': 0.0, 'var': 0.0, 'fact': 0.0}
+    total = 0
+    for odds, fair, ev, clv, profit in con.execute(
+            "SELECT odds, fair, ev, clv, profit FROM paper2 WHERE strategy=? AND src='сайт'"
+            " AND status IN ('выигрыш','проигрыш','возврат') AND COALESCE(void,0)=0", (code,)):
+        total += 1
+        if clv is None or not odds or not fair:
+            continue
+        p = ev / (odds - fair) if (ev and odds > fair) else 1.0 / fair
+        p = min(max(p, 0.0), 1.0)
+        expect_add(acc, stake_rub, odds, p, 1 + clv, (profit or 0) * stake_rub)
+    return expect_out(acc, total)
+
+
+def expect_coupon(acc, stake_rub, legs, mult):
+    """-176: купон — CLV-множитель и шанс перемножаются по ногам (нога «матч не состоялся» — кф 1, не считается); нет CLV
+    у какой-то ноги — купон не берётся (False)"""
+    pr = p = odds = 1.0
+    real = [l for l in legs if not l.get('void')]
+    if not real or any(l.get('clv') is None or not l.get('fair') or not l.get('odds') for l in real):
+        return False
+    for l in real:
+        pr *= 1 + l['clv']
+        p *= 1.0 / l['fair']
+        odds *= l['odds']
+    expect_add(acc, stake_rub, odds, min(p, 1.0), pr, (mult - 1) * stake_rub)
+    return True
+
+
 def expr_view(con, kind, stake_rub, live=None, links=None):
     """-130: таблица бумажных экспрессов Олимпа для окна (вид ЭА/ЭБ): итог купонов по 100 ₽, после налога 13% с выигрыша
     купона, держались ли цены всех ног через 90 с, CLV рассчитанных ног, последние купоны с ногами"""
@@ -7580,6 +7661,7 @@ def expr_view(con, kind, stake_rub, live=None, links=None):
             c[1] += 1
     hold_ok = hold_n = 0
     clv = []
+    exp_acc, exp_tot = {'n': 0, 'exp': 0.0, 'var': 0.0, 'fact': 0.0}, 0
     lg_of = dict(con.execute('SELECT match_id, league FROM matches'))
     for eid, created, legs_s, odds, ev_prod, status, mult in con.execute(
             'SELECT id, created, legs, odds, ev_prod, status, mult FROM expr WHERE kind=? ORDER BY created DESC', (kind,)):
@@ -7601,6 +7683,8 @@ def expr_view(con, kind, stake_rub, live=None, links=None):
                 v['lost_rub'] += prof
             else:
                 v['push'] += 1
+            exp_tot += 1
+            expect_coupon(exp_acc, stake_rub, legs, mult)              # -176
         elif min(l['start_ts'] for l in legs) > now:
             v['wait'] += 1
         else:
@@ -7633,6 +7717,7 @@ def expr_view(con, kind, stake_rub, live=None, links=None):
     v['profit_tax_rub'] = round(v['profit_tax_rub'])
     v['hold'] = {'ok': hold_ok, 'n': hold_n}
     v['clv'] = {'mean': round(100 * sum(clv) / len(clv), 1) if clv else None, 'n': len(clv)}
+    v['expect'] = expect_out(exp_acc, exp_tot)
     return v
 
 
@@ -7718,6 +7803,7 @@ def paper_stats(con, stake_rub):
                                 'profit_rub': None if status == 'open' else round((profit or 0) * stake_rub),
                                 'early': bool(early), 'early_at': e_at or '',
                                 'early_sc': [e_h, e_a] if e_h is not None else None, 'void': bool(vd)})
+        out['expect'] = expect_single(con, code, stake_rub)       # -176
         main_out['views'][code] = out
     out = main_out
     for k in ('simple', 'simple_total', 'bets'):
@@ -7878,6 +7964,58 @@ BB_PIN_SPORT = 4          # «Basketball» у Pinnacle (/sports, разведк�
 RU_LAT = dict(zip('абвгдеёжзийклмнопрстуфхцчшщъыьэюя',
                   ['a', 'b', 'v', 'g', 'd', 'e', 'e', 'zh', 'z', 'i', 'i', 'k', 'l', 'm', 'n', 'o', 'p', 'r', 's', 't', 'u',
                    'f', 'h', 'ts', 'ch', 'sh', 'sch', '', 'i', '', 'e', 'iu', 'ia']))
+
+
+def universe_measure(pin, feeds, matches, now=None, hours=24):
+    """-176 (владелец 10.12: «упало количество ставок»; только запись): сколько матчей ближайших суток есть у Pinnacle и контор
+    и сколько из них сопоставлено со списком odds.ru (в работу программы идут только матчи из этого списка). Для матчей
+    Pinnacle без пары в odds.ru — есть ли похожий матч у Олимпа/PARI (русские названия против английских по грубому звучанию
+    `lat_sim`, обе команды ≥0.6, начало ±20 мин) — оценка, не сопоставление."""
+    now = now or time.time()
+    end = now + hours * 3600
+    out = {'ts': now_str(), 'hours': hours,
+           'oddsru': sum(1 for m in matches.values() if now < (m.get('start') or 0) <= end)}
+    reg = [(pid, r) for pid, r in list(pin.regular.items()) if now < r.get('start', 0) <= end]
+    mapped = [pid for pid, _ in reg if pin.match_map.get(pid)]
+    out['pinnacle'] = {'n': len(reg), 'mapped': len(mapped), 'not_tried': sum(1 for pid, _ in reg if pid not in pin.match_map)}
+    evs = []
+    for f in feeds:
+        try:
+            fl = [e for e in f.football() if now < (e.get('startTime') or 0) <= end]
+        except Exception:
+            continue
+        mm = getattr(f, 'match_map', {})
+        out[f.name] = {'n': len(fl), 'mapped': sum(1 for e in fl if mm.get(e['id']))}
+        if f.name in ('Олимп', 'PARI'):
+            evs += [(e['startTime'], f.name, e.get('team1') or '', e.get('team2') or '') for e in fl]
+    evs.sort()
+    starts = [e[0] for e in evs]
+    lg_cnt, lg_bk, near = collections.Counter(), collections.Counter(), collections.Counter()
+    samples = []
+    for pid, r in reg:
+        if pin.match_map.get(pid):
+            continue
+        lname = (pin.leagues.get(r.get('league')) or {}).get('name', '') or str(r.get('league'))
+        lg_cnt[lname] += 1
+        i = bisect.bisect_left(starts, r['start'] - 1200)
+        hit = set()
+        while i < len(evs) and evs[i][0] <= r['start'] + 1200:
+            _, bk, h, a = evs[i]
+            if bk not in hit and min(lat_sim(h, r['home']), lat_sim(a, r['away'])) >= 0.6:
+                hit.add(bk)
+            i += 1
+        for bk in hit:
+            near[bk] += 1
+        if hit:
+            lg_bk[lname] += 1
+            if len(samples) < 15:
+                samples.append([lname, r['home'], r['away'], datetime.datetime.fromtimestamp(r['start'], MSK).strftime('%d.%m %H:%M'),
+                                sorted(hit)])
+    out['unmapped'] = {'n': len(reg) - len(mapped), 'like_bk': dict(near),
+                       'like_any': sum(lg_bk.values()),
+                       'leagues': [[k, n, lg_bk.get(k, 0)] for k, n in lg_cnt.most_common(25)], 'samples': samples}
+    out['cols'] = 'leagues: лига Pinnacle, матчей без пары в odds.ru, из них похоже есть у Олимпа/PARI'
+    return out
 
 
 def lat_key(name):
