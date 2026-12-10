@@ -5480,7 +5480,7 @@ class Collector:
             log(f"вкладки зашли заново ({len(res)}): Chrome {before} → {after} МБ")
 
     def universe_step(self):
-        """-176: раз в 30 мин (`UNIVERSE_EVERY`) — замер `universe_measure` → status.universe (последний и история 48 замеров)"""
+        """-176: раз в 30 мин (`UNIVERSE_EVERY`) — замер `universe_iter` → STATE.universe (в отчёт) (последний и история 48 замеров)"""
         now = time.time()
         if getattr(self, 'uni_ts', None) is None:
             self.uni_ts = now - UNIVERSE_EVERY + 600      # первый замер — через 10 мин после запуска (потоки контор наполнятся)
@@ -5508,6 +5508,11 @@ class Collector:
             return
         except StopIteration as e:
             u = e.value
+        except Exception as e:                   # ошибка посреди замера — замер бросить, причину — в отчёт
+            self.uni_job = None
+            with STATE.lock:
+                STATE.universe = dict(getattr(STATE, 'universe', None) or {}, error=now_str() + ' ' + str(e)[:200])
+            raise
         self.uni_job = None
         u['unmapped']['sec'] = round(job['sec'] + time.time() - t0, 2)
         u['unmapped']['passes'] = job['passes']

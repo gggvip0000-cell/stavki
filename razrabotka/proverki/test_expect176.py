@@ -134,4 +134,17 @@ assert c.uni_job is not None and not getattr(c, 'uni_drop', 0) and c.uni_job['pa
 S.time.time = lambda: T + 3605
 c.universe_step()                                             # прежний брошен, сразу начат новый
 assert c.uni_drop == 1 and c.uni_ts == T + 3605                # новый замер начат сразу
+# ошибка посреди замера: замер брошен, причина — в отчёте, следующий круг ошибку не повторяет
+def bad():
+    yield
+    raise KeyError('сломано')
+c.uni_job = {'it': bad(), 'sec': 0.0, 'passes': 0}
+c.universe_step()
+try:
+    c.universe_step()
+    assert False
+except KeyError:
+    pass
+assert c.uni_job is None and 'сломано' in S.STATE.universe['error']
+c.universe_step()                                             # нового замера ещё рано — тихо
 print('ВСЁ ОК')
