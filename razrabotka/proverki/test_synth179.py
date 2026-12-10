@@ -47,6 +47,7 @@ reg(11, 'Petrojet', 'Ghazl', NOW + 30 * H)                         # дальш�
 reg(12, 'Tala Al Jaish', 'Aswan', NOW + 2 * H)                     # событие уже за другим матчем программы
 reg(13, 'Smouha', 'Enppi', NOW + 2 * H)                            # событие PARI уже сопоставлено с odds.ru
 reg(14, 'Ghazl El Mahalla', 'Modern Sport', NOW + 3 * H)           # у PARI начало на 5 мин раньше
+reg(15, 'Enppi', 'Ceramica Cleopatra', NOW + 5 * H)                # «не нашёлся» устарел: матч уже в списке odds.ru (778)
 
 
 class Feed(S.DirectFeed):
@@ -73,13 +74,14 @@ pari = Feed('PARI', [ev(50, 'Исмаили', 'Кахраба Исмаилия',
                      ev(59, 'ЗЕД', 'Вади Дегла', NOW + 4 * H),
                      ev(60, 'Петроджет', 'Газль', NOW + 30 * H),
                      ev(61, 'Тала', 'Асуан', NOW + 2 * H), ev(62, 'Смуха', 'ЭНППИ', NOW + 2 * H),
-                     ev(63, 'Газль', 'Модерн Спорт', NOW + 3 * H - 300)],
+                     ev(63, 'Газль', 'Модерн Спорт', NOW + 3 * H - 300),
+                     ev(64, 'ЭНППИ', 'Керамика Клеопатра', NOW + 5 * H)],
             {50: ('Ismaily', 'Kahraba Ismailia'), 51: ('Tanta', 'Baladiyyat Al Mehalla'),
              52: ('Tanta', 'Baladiyyat Al Mehalla'), 53: ('Al Masry', 'Zamalek'),
              54: ('Uniao (W)', 'Estrela Potiguar (W)'), 55: ('Palmeiras (W)', 'Santos (W)'),
              56: ('La Viena', 'El Mansoura'), 57: ('El Gouna', 'Haras El Hodood'), 58: ('Pyramids', 'Ceramica'),
              59: ('ZED', 'Wadi Degla'), 60: ('Petrojet', 'Ghazl'), 61: ('Tala Al Jaish', 'Aswan'),
-             62: ('Smouha', 'Enppi'), 63: ('Ghazl El Mahalla', 'Modern Sport')})
+             62: ('Smouha', 'Enppi'), 63: ('Ghazl El Mahalla', 'Modern Sport'), 64: ('Enppi', 'Ceramica Cleopatra')})
 pari.match_map[53] = 555                                            # PARI уже сопоставлен с odds.ru
 pari.match_map[61] = -999                                           # уже за другим матчем программы
 pari.match_map[62] = 556
@@ -88,10 +90,22 @@ olimp = Feed('Олимп', [ev('o1', 'Исмаилий', 'Кахраба', NOW +
              {'o1': ('Ismaily', 'Kahraba Ismailia'), 'o2': ('Tanta', 'Baladiyyat Al Mehalla'),
               'o4': ('Uniao (W)', 'Estrela Potiguar (W)')})
 S.STATE.matches = {555: {'id': 555, 'title': 'Аль-Масри — Замалек', 'start': NOW + 5 * H, 'league': 'Египет: 1',
-                         'home': 'Аль-Масри', 'away': 'Замалек', 'home_en': 'al-masry', 'away_en': 'zamalek'}}
+                         'home': 'Аль-Масри', 'away': 'Замалек', 'home_en': 'al-masry', 'away_en': 'zamalek'},
+                   778: {'id': 778, 'title': 'ЭНППИ — Керамика Клеопатра', 'start': NOW + 5 * H, 'league': 'Египет: 1',
+                         'home': 'ЭНППИ', 'away': 'Керамика Клеопатра', 'home_en': 'enppi', 'away_en': 'ceramica-cleopatra'}}
+pari.match_map[64], pari.match_tried[64] = None, NOW - 300          # «нет» 5 мин назад — ещё помнится
 
 c = S.Collector.__new__(S.Collector)
 c.con, c.pin, c.feeds, c.cfg = con, pin, [pari, olimp], {'hours_ahead': 24, 'leagues_only': [], 'pause_between_requests': 0}
+for pid in pin.match_map:
+    pin.match_tried[pid] = NOW - 300
+# список odds.ru ещё не получали с тех пор, как матчи вошли в горизонт, — ничего не заводится
+c.last_events = NOW - 23 * H
+T[0] = NOW - 61
+c.synth_step()
+assert not [k for k in S.STATE.matches if k < 0]
+T[0] = NOW
+c.last_events = NOW - 30
 c.synth_step()
 got = sorted(k for k in S.STATE.matches if k < 0)
 assert got == [-4, -1], got
@@ -108,7 +122,10 @@ for eid in (51, 52, 55, 56, 57, 58, 59, 60, 63):
     assert not pari.match_map.get(eid), eid
 assert olimp.match_map.get('o1') == -1 and olimp.match_map.get('o4') == -4 and not olimp.match_map.get('o2')
 assert c.synth_stat['created'] == 2 and c.synth_stat['linked'] == {'PARI': 2, 'Олимп': 2}, c.synth_stat
-assert c.synth_stat['conflict'] == 1 and c.synth_stat['active'] == 2
+assert c.synth_stat['conflict'] == 2 and c.synth_stat['active'] == 2    # событие 61 — в обоих проходах
+# устаревшее «не нашёлся»: сверка заново находит матч odds.ru — копия не заводится, обе стороны привязаны к odds.ru
+assert -15 not in S.STATE.matches and pin.match_map[15] == (778, False) and pari.match_map[64] == 778
+assert c.synth_stat['in_oddsru'] >= 1
 rows = con.execute('SELECT match_id, title, league, start_ts, url, home_en, away_en FROM matches WHERE match_id < 0'
                    ' ORDER BY match_id').fetchall()
 assert [x[0] for x in rows] == [-4, -1] and rows[1][1] == 'Исмаили — Кахраба Исмаилия' and rows[1][5] == 'Ismaily'
@@ -127,15 +144,40 @@ assert c.synth_create(2, pari.evs[1], pari) is False and -2 not in S.STATE.match
 
 # --- odds.ru: в пакеты запросов матчи программы не попадают
 S.STATE.pin_fair = {}
-assert [x['id'] for x in c.pick_batch(10)] == [555]
+assert sorted(x['id'] for x in c.pick_batch(10)) == [555, 778]
 best, _ = c.pick_next()
-assert best['id'] == 555
+assert best['id'] > 0
+
+# --- начало у Pinnacle сдвинули — сдвигается и у матча программы
+pin.regular[1]['start'] = NOW + 3 * H + 1800
+T[0] = NOW + 130
+c.synth_step()
+assert S.STATE.matches[-1]['start'] == NOW + 3 * H + 1800
+assert con.execute('SELECT start_ts FROM matches WHERE match_id=-1').fetchone()[0] == NOW + 3 * H + 1800
+pin.regular[1]['start'] = NOW + 3 * H
+T[0] = NOW + 200
+c.synth_step()
+assert S.STATE.matches[-1]['start'] == NOW + 3 * H
 
 # --- refresh_events: матчи программы живут до начала; после перезапуска — из базы
 c.get_json = lambda path: {'leagues': []}
 c.settle_paper = lambda: None
 c.cfg['refresh_events_sec'] = 120
 S.STATE.matches[-77] = {'id': -77, 'start': NOW - 60, 'title': 'началось'}         # уже начался — уходит
+dt = S.datetime.datetime.fromtimestamp(NOW + 3 * H, S.MSK)
+dt5 = S.datetime.datetime.fromtimestamp(NOW + 5 * H, S.MSK)
+oddsru = {'leagues': [{'id': 1, 'region': 'Египет', 'title': '2', 'events': [
+    {'id': 901, 'url': '/match/kahraba-ismailia-vs-ismaily/12-11/', 'home': {'id': 11, 'title': 'Исмаили'},
+     'away': {'id': 12, 'title': 'Кахраба'}, 'date': dt.strftime('%Y-%m-%d'), 'time': dt.strftime('%H:%M'),
+     'status': {'name': 'upcoming'}},                              # тот же матч появился в odds.ru — копию не берём
+    {'id': 902, 'url': '/match/smouha-vs-enppi/21-22/', 'home': {'id': 21, 'title': 'Смуха'},
+     'away': {'id': 22, 'title': 'ЭНППИ'}, 'date': dt5.strftime('%Y-%m-%d'), 'time': dt5.strftime('%H:%M'),
+     'status': {'name': 'upcoming'}}]}]}
+c.get_json = lambda path: oddsru
+c.refresh_events()
+assert sorted(S.STATE.matches) == [-4, -1, 902], sorted(S.STATE.matches)
+assert [x[1:] for x in c.synth_dups] == [[901, -1]], c.synth_dups
+c.get_json = lambda path: {'leagues': []}
 c.refresh_events()
 assert sorted(S.STATE.matches) == [-4, -1], sorted(S.STATE.matches)
 con.execute('DELETE FROM matches WHERE match_id = -4')               # второй раз — уже не из базы, а из памяти
