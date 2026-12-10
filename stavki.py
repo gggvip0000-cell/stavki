@@ -33,7 +33,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.10-176"
+VERSION = "2026.12.10-177"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -5234,10 +5234,19 @@ class Collector:
             raise RuntimeError('не удалось запустить браузер')
         self.page = self.browser.new_page(locale='ru-RU')
         lighten_page(self.page, 'odds.ru')          # -159
-        self.page.goto('https://odds.ru/football/', wait_until='domcontentloaded', timeout=90000)
-        self.page.wait_for_timeout(5000)
-        log('браузер открыт, odds.ru загружен')
-        park_feed(self, 'odds.ru')                  # -153: облегчить вкладку odds.ru
+        # -177 (отчёт 10.12 22:12): при перезапуске браузера после обрыва связи odds.ru не открылся (ERR_CONNECTION_TIMED_OUT),
+        # ошибка вылетала отсюда — вкладки Олимпа, PARI, Винлайна заново не открывались и до конца опрашивались закрытые
+        # («Target page, context or browser has been closed», Олимп без цен 50 мин). Теперь odds.ru не открылся — ошибка
+        # в окно, а конторы и Pinnacle открываются всё равно; odds.ru программа спрашивает дальше, не ответит — новый перезапуск.
+        try:
+            self.page.goto('https://odds.ru/football/', wait_until='domcontentloaded', timeout=90000)
+            self.page.wait_for_timeout(5000)
+            log('браузер открыт, odds.ru загружен')
+            park_feed(self, 'odds.ru')              # -153: облегчить вкладку odds.ru
+        except Exception as e:
+            if not getattr(self, 'ever_ok', False):
+                raise                               # первый запуск — как раньше (main решает, что делать)
+            add_error('odds.ru не открылся при перезапуске браузера: ' + str(e).splitlines()[0][:120], 'odds.ru открытие')
         for f in self.feeds:
             self.feed_start(f)
         self.start_pin()
@@ -6304,6 +6313,15 @@ class Collector:
                 f.fails += 1
                 f.last_poll = time.time()
                 f.last_error = str(e).splitlines()[0][:160]
+                if 'has been closed' in f.last_error and self.browser is not None:
+                    # -177: вкладка конторы закрыта (браузер перезапущен, а её не открыли заново) — открыть заново сразу
+                    try:
+                        f.page.close()
+                    except Exception:
+                        pass
+                    f.page, f.need_start, f.start_try = None, True, 0
+                    f.start_fails = getattr(f, 'start_fails', 0)
+                    log(f'{f.name}: вкладка закрыта — открываю сайт заново')
                 with STATE.lock:
                     STATE.status['feeds'].setdefault(f.name, {}).update(error=f.last_error, fails=f.fails,
                                                                         page_url=f.page_url, host=f.host)
