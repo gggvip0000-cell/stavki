@@ -33,7 +33,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2026.12.10-178"
+VERSION = "2026.12.11-179"
 REPO_RAW = "https://raw.githubusercontent.com/gggvip0000-cell/stavki/main/"
 HERE = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 3            # Stavki.bat на этот код скачивает свежую версию и запускает снова
@@ -411,6 +411,17 @@ UNIVERSE_EVERY = 1800      # -176: замер матчей суток (Pinnacle/
 EN_RECON_EVERY = 3600
 EN_RECON_BOOKS = ('PARI', 'Олимп')
 EN_TH = (0.5, 0.6, 0.7, 0.8, 0.9)
+# -179 (владелец 10.12 «да»: брать в работу и матчи Pinnacle, которых нет в списке odds.ru; отчёт 11.12 01:16 — по английским
+# названиям PARI/Олимпа свои пары находятся у 88–91%, чужих 0 при любом пороге, начало совпадает до секунды у всех 137 пар):
+# матч Pinnacle без пары в odds.ru, у которого PARI показывает ровно одно такое же событие (обе команды по-английски ≥0.7, в той
+# же ориентации, начало ±2 мин, пара единственная с обеих сторон), заводится как свой матч программы с номером −(номер Pinnacle).
+# Итог — по лайву PARI («(a-b c-d) ИТОГ»), иначе вручную. Олимп привязывается к такому матчу так же, по английским названиям.
+SYNTH_ON = True
+SYNTH_EVERY = 60
+SYNTH_SIM = 0.7
+SYNTH_DT = 120
+SYNTH_ANCHOR = 'PARI'               # без события PARI матч не заводится: итог нужен из лайва PARI
+SYNTH_LINK = ('Олимп',)
 BK_CORNER_TOL = 120        # -173: угловые лайва — не раньше чем за 2 мин до последнего показа счёта матча
 # -175: у Олимпа odds_ts — время снятия цены опросом, у Винлайна — время запуска потока (поток шлёт цену сам): для них
 # «Pinnacle после изменения цены конторы» не проверить, свежесть — только по возрасту цены Pinnacle, pin_lag не пишется у Винлайна
@@ -5606,6 +5617,141 @@ class Collector:
             st['sec'] = round(time.time() - t0, 1)
             f.en_stat = st
 
+    def synth_step(self):
+        """-179: раз в минуту — матчи Pinnacle без пары в odds.ru, у которых по английским названиям есть ровно одно событие PARI
+        (`synth_pairs`), заводятся как матчи программы (номер −pid, `synth_create`); к ним по тем же правилам привязывается Олимп.
+        Счёт в окно и отчёт — self.synth_stat."""
+        now = time.time()
+        if not SYNTH_ON or now - getattr(self, 'synth_ts', 0) < SYNTH_EVERY:
+            return
+        self.synth_ts = now
+        st = self.synth_stat = getattr(self, 'synth_stat', None) or {'created': 0, 'linked': {}, 'conflict': 0, 'samples': []}
+        feeds = {f.name: f for f in self.feeds}
+        hours = self.cfg['hours_ahead']
+        anchor = feeds.get(SYNTH_ANCHOR)
+        if anchor is not None and getattr(anchor, 'en_names', None):
+            for eid, (pid, e) in synth_pairs(self.pin, anchor, now, hours).items():
+                mid = -pid
+                cur = anchor.match_map.get(eid)
+                if cur == mid:
+                    continue
+                if cur:                                   # событие уже за другим матчем программы — не трогаем
+                    st['conflict'] += 1
+                    continue
+                with STATE.lock:
+                    have = mid in STATE.matches
+                if not have and (self.synth_in_oddsru(anchor, e, pid) or not self.synth_create(pid, e, anchor)):
+                    continue
+                self.synth_link(anchor, eid, mid)
+        for name in SYNTH_LINK:
+            f = feeds.get(name)
+            if f is None or not getattr(f, 'en_names', None):
+                continue
+            for eid, (pid, e) in synth_pairs(self.pin, f, now, hours).items():
+                mid = -pid
+                with STATE.lock:
+                    have = mid in STATE.matches
+                cur = f.match_map.get(eid)
+                if not have or cur == mid:
+                    continue
+                if cur:
+                    st['conflict'] += 1
+                    continue
+                if self.synth_in_oddsru(f, e):         # событие на деле сопоставилось с матчем odds.ru
+                    continue
+                self.synth_link(f, eid, mid)
+        # начало матча у Pinnacle сдвинули — и у матча программы
+        with self.pin.lock:
+            starts = {-pid: r['start'] for pid, r in self.pin.regular.items()}
+        moved = []
+        with STATE.lock:
+            for mid, m in STATE.matches.items():
+                if mid < 0 and mid in starts and abs(starts[mid] - m['start']) >= 60:
+                    m['start'] = starts[mid]
+                    m['start_str'] = datetime.datetime.fromtimestamp(m['start'], MSK).strftime('%d.%m %H:%M')
+                    moved.append((m['start'], mid))
+            st['active'] = sum(1 for k in STATE.matches if k < 0)
+        if moved:
+            self.con.executemany('UPDATE matches SET start_ts=? WHERE match_id=?', moved)
+            self.con.commit()
+            st['moved'] = st.get('moved', 0) + len(moved)
+        st['ts'] = now_str()
+
+    def synth_in_oddsru(self, f, e, pid=None):
+        """-179 (проверка Fable: «не нашёлся в odds.ru» у Pinnacle и конторы помнится до 10 мин, а Pinnacle перепроверяет лишь при
+        опросе лиги — матч, только что вошедший в список odds.ru, заводился бы копией): перед тем как завести матч или привязать к
+        нему событие — сверить заново, без запомненного «нет», с нынешним списком odds.ru. Нашёлся — привязка к матчу odds.ru
+        (как обычно), и матч программы не заводится. Список odds.ru ещё не получен с тех пор, как матч вошёл в горизонт, — тоже нет."""
+        with STATE.lock:
+            pos = {k: v for k, v in STATE.matches.items() if k > 0}
+        found = False
+        if pid is not None:
+            with self.pin.lock:
+                r = self.pin.regular.get(pid)
+                if not r:
+                    return True
+                if not pos or getattr(self, 'last_events', 0) < r['start'] - self.cfg['hours_ahead'] * 3600 + 60:
+                    return True
+                self.pin.match_tried[pid] = 0
+                got = self.pin.map_match(pid, pos)
+                found = bool(got) and got[0] > 0           # запомненный −pid — не матч odds.ru
+        f.match_tried[e['id']] = 0                         # и событие конторы — сразу, чтобы обе стороны встали на матч odds.ru
+        got = f.match_to_oddsru(e, pos)
+        found = bool(got) and got > 0 or found
+        if found:
+            self.synth_stat['in_oddsru'] = self.synth_stat.get('in_oddsru', 0) + 1
+        return found
+
+    def synth_create(self, pid, e, f):
+        """-179: матч программы по матчу Pinnacle pid и событию конторы e (русские названия — конторы, английские и начало — Pinnacle)"""
+        pin = self.pin
+        with pin.lock:
+            r = pin.regular.get(pid)
+            if not r or (pin.match_map.get(pid) and pin.match_map[pid][0] != -pid):
+                return False
+            r = dict(r)
+            lg = (pin.leagues.get(r.get('league')) or {}).get('name', '')
+        mid = -pid
+        league = synth_league(lg)
+        if not is_women(league) and (en_tokens(r['home'])[1] | en_tokens(r['away'])[1]) & {'w', 'women'}:
+            league += ' (Women)'                          # женский матч и в названии лиги — для is_women (поиск итога, ссылок)
+        st = datetime.datetime.fromtimestamp(r['start'], MSK)
+        m = {'id': mid, 'url': '', 'home': e.get('team1') or r['home'], 'away': e.get('team2') or r['away'],
+             'league': league, 'start': r['start'], 'start_str': st.strftime('%d.%m %H:%M'),
+             'home_en': r['home'], 'away_en': r['away'], 'last_update': None, 'no_pin': 0, 'synth': pid}
+        m['title'] = f"{m['home']} — {m['away']}"
+        with pin.lock:                                    # Pinnacle: матч pid — этот матч программы; лигу опросить сразу
+            if pin.match_map.get(pid) and pin.match_map[pid][0] != mid:
+                return False                              # поток Pinnacle успел сопоставить его с odds.ru
+            pin.match_map[pid] = (mid, False)             # сначала Pinnacle (taken), потом список матчей — чтобы поток
+            pin.match_tried[pid] = time.time()            # Pinnacle не отдал −pid другому матчу Pinnacle
+            pin.taken[mid] = pid
+            pin.taken_sc[mid] = 1.0
+            lgd = pin.leagues.get(r.get('league'))
+            if lgd:
+                lgd['last'] = 0
+        with STATE.lock:
+            STATE.matches[mid] = m
+        self.con.execute('INSERT OR REPLACE INTO matches (match_id, title, league, start_ts, url, home_en, away_en)'
+                         ' VALUES (?,?,?,?,?,?,?)', (mid, m['title'], league, r['start'], '', r['home'], r['away']))
+        self.con.commit()
+        st_ = self.synth_stat
+        st_['created'] += 1
+        st_['samples'] = (st_['samples'] + [[now_str(), league, m['title'], f"{r['home']} — {r['away']}",
+                                             m['start_str'], f.name]])[-15:]
+        log(f'матч не из списка odds.ru: {m["title"]} ({league}, {m["start_str"]}) — по Pinnacle и {f.name}')
+        return True
+
+    def synth_link(self, f, eid, mid):
+        """-179: событие конторы — к матчу программы (сходство 1.0: другое событие по русским названиям его не отберёт)"""
+        f.ev_seen = getattr(f, 'ev_seen', {})
+        f.ev_seen[eid] = time.time()                      # событие есть у конторы (для claim_alive)
+        if f.claim_match(eid, mid, 1.0) == mid:
+            f.match_map[eid] = mid
+            f.match_tried[eid] = time.time()
+            lk = self.synth_stat['linked']
+            lk[f.name] = lk.get(f.name, 0) + 1
+
     def load_step(self):
         """-153: сколько ест каждая вкладка программы (раз в 10 мин) → status.load (в отчёт): память скриптов страницы (МБ),
         число элементов страницы и доля одного ядра процессора за прошедшие 10 мин; всё вместе — по процессам браузера."""
@@ -5823,10 +5969,31 @@ class Collector:
             raise RuntimeError('список матчей не получен ни за один день')
         self.con.commit()
         self.settle_paper()
+        ts_now = now.timestamp()
+        keep = {}
+        if not getattr(self, 'synth_loaded', False):     # -179: матчи не из списка odds.ru, заведённые до перезапуска
+            self.synth_loaded = True
+            for mid, title, league, st, he, ae in self.con.execute(
+                    'SELECT match_id, title, league, start_ts, home_en, away_en FROM matches WHERE match_id < 0'
+                    ' AND start_ts > ? AND start_ts <= ?', (ts_now, horizon.timestamp())).fetchall():
+                h, _, a = (title or '').partition(' — ')
+                keep[mid] = {'id': mid, 'url': '', 'home': h, 'away': a, 'title': title, 'league': league, 'start': st,
+                             'start_str': datetime.datetime.fromtimestamp(st, MSK).strftime('%d.%m %H:%M'),
+                             'home_en': he, 'away_en': ae, 'last_update': None, 'no_pin': 0, 'synth': -mid}
+        with STATE.lock:
+            for mid, m in list(STATE.matches.items()):   # -179: свои матчи программы живут до начала (как матчи odds.ru)
+                if mid < 0 and m['start'] > ts_now:
+                    keep[mid] = m
+        dup = synth_dups(found, keep)                     # -179: матч появился в odds.ru позже — копию odds.ru не берём
+        for mid in dup:
+            found.pop(mid, None)
+        if dup:
+            self.synth_dups = (getattr(self, 'synth_dups', []) + [[now_str(), d, dup[d]] for d in dup])[-30:]
         with STATE.lock:
             for mid in list(STATE.matches):
                 if mid not in found:
                     STATE.matches.pop(mid)
+            STATE.matches.update(keep)
             for mid, m in found.items():
                 old = STATE.matches.get(mid, {})
                 m['last_update'] = old.get('last_update')
@@ -5859,6 +6026,8 @@ class Collector:
         best, best_over = None, -1e9
         with STATE.lock:
             for m in STATE.matches.values():
+                if m.get('id', 0) < 0:                      # -179
+                    continue
                 last = m.get('last_update') or 0
                 over = (now - last) / self.interval_for(m, now)
                 if over > best_over:
@@ -6275,6 +6444,13 @@ class Collector:
         этот счёт = итогу odds.ru, — итог основного времени известен: в bk_final (временная таблица этого прохода)."""
         self.con.execute('CREATE TEMP TABLE IF NOT EXISTS bk_final (match_id INTEGER PRIMARY KEY)')
         self.con.execute('DELETE FROM bk_final')
+        # -179: у матча не из списка odds.ru (номер < 0) итога odds.ru нет — итог основного времени = «(a-b c-d) ИТОГ» лайва PARI
+        # (ровно два тайма, их сумма = счёт лайва); дальше — как у всех: bk_final, угловые, экспрессы
+        for mid, s1, s2, cm in self.con.execute(
+                "SELECT match_id, s1, s2, comment FROM bk_scores WHERE part='ft' AND match_id < 0 AND comment LIKE '%ИТОГ%'"
+                ' AND match_id NOT IN (SELECT match_id FROM results)').fetchall():
+            if bk_final_ok(s1, s2, cm, s1, s2):
+                self.con.execute('INSERT OR IGNORE INTO results VALUES (?,?,?,?)', (mid, s1, s2, time.time()))
         for mid, s1, s2, cm, rh, ra in self.con.execute(
                 "SELECT b.match_id, b.s1, b.s2, b.comment, r.home, r.away FROM bk_scores b JOIN results r ON r.match_id ="
                 " b.match_id WHERE b.part='ft' AND b.comment LIKE '%ИТОГ%' AND b.match_id IN"
@@ -7114,6 +7290,8 @@ class Collector:
         with STATE.lock:
             scored = []
             for m in STATE.matches.values():
+                if m.get('id', 0) < 0:                      # -179: матча нет на odds.ru — его цены там не спрашиваем
+                    continue
                 last = m.get('last_update') or 0
                 scored.append(((now - last) / self.interval_for(m, now), m))
         scored.sort(key=lambda x: -x[0])
@@ -7516,6 +7694,10 @@ class Collector:
                         self.en_names_step()                # -178
                     except Exception as e:
                         log('английские названия контор: ' + str(e).splitlines()[0][:120])
+                    try:
+                        self.synth_step()                   # -179
+                    except Exception as e:
+                        log('матчи не из списка odds.ru: ' + str(e).splitlines()[0][:120])
                     if getattr(self, 'recon_ts', None) is None:
                         self.recon_ts = time.time() - 1500          # первая разведка видов спорта — через 5 мин после запуска
                     if time.time() - self.recon_ts > 1800:
@@ -8115,7 +8297,8 @@ def universe_iter(pin, feeds, matches, now=None, hours=24):
     now = now or time.time()
     end = now + hours * 3600
     out = {'ts': now_str(), 'hours': hours,
-           'oddsru': sum(1 for m in matches.values() if now < (m.get('start') or 0) <= end)}
+           'oddsru': sum(1 for k, m in matches.items() if k > 0 and now < (m.get('start') or 0) <= end),
+           'synth': sum(1 for k, m in matches.items() if k < 0 and now < (m.get('start') or 0) <= end)}
     reg = [(pid, r) for pid, r in list(pin.regular.items()) if now < r.get('start', 0) <= end]
     mapped = [pid for pid, _ in reg if pin.match_map.get(pid)]
     out['pinnacle'] = {'n': len(reg), 'mapped': len(mapped), 'not_tried': sum(1 for pid, _ in reg if pid not in pin.match_map)}
@@ -8181,6 +8364,81 @@ def en_pair_sim(nm, r, orient=False):
     return best if orient else best[:2]
 
 
+def synth_sim(nm, r, lgname=''):
+    """-179: сходство английских названий события конторы (хозяева, гости) с матчем Pinnacle В ТОЙ ЖЕ ориентации — меньшая из
+    двух команд. Женский матч — только с женским (пометки W/Women в названиях, у Pinnacle — и название лиги), названия женских
+    сравниваются без пометки (у конторы «Uniao (W)», у Pinnacle «Uniao» в лиге «… Women»)."""
+    p_w = is_women(lgname) or bool((en_tokens(r['home'])[1] | en_tokens(r['away'])[1]) & {'w', 'women'})
+    b_w = bool((en_tokens(nm[0])[1] | en_tokens(nm[1])[1]) & {'w', 'women'})
+    if p_w != b_w:
+        return 0.0
+    if p_w:
+        return min(en_sim(no_w(nm[0]), no_w(r['home'])), en_sim(no_w(nm[1]), no_w(r['away'])))
+    return min(en_sim(nm[0], r['home']), en_sim(nm[1], r['away']))
+
+
+def synth_pairs(pin, f, now, hours):
+    """-179: события конторы f без матча odds.ru ↔ матчи Pinnacle без матча odds.ru (или уже заведённые программой, −pid) по
+    английским названиям (`f.en_names`): обе команды ≥ SYNTH_SIM в той же ориентации, начало ±SYNTH_DT, пара единственная
+    с обеих сторон (у события — один такой матч Pinnacle, у матча — одно такое событие) → {id события: (pid, событие)}"""
+    names = getattr(f, 'en_names', None) or {}
+    if not names:
+        return {}
+    end = now + hours * 3600
+    with pin.lock:
+        regs = sorted((r['start'], pid, r, (pin.leagues.get(r.get('league')) or {}).get('name', ''))
+                      for pid, r in pin.regular.items()
+                      if now < r.get('start', 0) <= end and pid in pin.match_map
+                      and (pin.match_map[pid] is None or pin.match_map[pid][0] == -pid))
+    starts = [x[0] for x in regs]
+    mm = getattr(f, 'match_map', {})
+    by_ev, by_pid = {}, collections.defaultdict(list)
+    for e in f.football():
+        st = e.get('startTime') or 0
+        nm = names.get(e['id'])
+        if not (now < st <= end) or not nm or not nm[0] or not nm[1]:
+            continue
+        cur = mm.get(e['id'])
+        if cur and cur > 0:                      # у события уже есть матч odds.ru
+            continue
+        i = bisect.bisect_left(starts, st - SYNTH_DT)
+        good = []
+        while i < len(regs) and regs[i][0] <= st + SYNTH_DT:
+            _, pid, r, lg = regs[i]
+            i += 1
+            if synth_sim(nm, r, lg) >= SYNTH_SIM:
+                good.append(pid)
+        if len(good) == 1:
+            by_ev[e['id']] = (good[0], e)
+            by_pid[good[0]].append(e['id'])
+    return {eid: v for eid, v in by_ev.items() if len(by_pid[v[0]]) == 1}
+
+
+def synth_dups(found, synth):
+    """-179: матчи списка odds.ru, совпадающие с матчем программы (начало ±SYNTH_DT, обе команды по-английски ≥ SYNTH_SIM, в любой
+    ориентации — у адреса odds.ru порядок команд бывает свой): {номер odds.ru: номер матча программы}"""
+    out = {}
+    for oid, m in found.items():
+        if not m.get('home_en') or not m.get('away_en'):
+            continue
+        for sid, sm in synth.items():
+            if abs(sm['start'] - m['start']) > SYNTH_DT or not sm.get('home_en'):
+                continue
+            if is_women(m.get('league')) != is_women(sm.get('league')):     # женский — только с женским
+                continue
+            a, b = no_w(m['home_en']), no_w(m['away_en'])
+            h, w = no_w(sm['home_en']), no_w(sm['away_en'])
+            if max(min(en_sim(a, h), en_sim(b, w)), min(en_sim(a, w), en_sim(b, h))) >= SYNTH_SIM:
+                out[oid] = sid
+                break
+    return out
+
+
+def synth_league(lgname):
+    """-179: «Egypt - Division 2» (Pinnacle) → «Egypt: Division 2» (как у матчей odds.ru: страна плашкой, чемпионат жирным)"""
+    return re.sub(r'\s+-\s+', ': ', lgname or 'Pinnacle', count=1)
+
+
 def en_match_measure(pin, feeds, fls, reg, out):
     """-178 (только запись, в замер матчей суток): у контор, отдавших линию по-английски (`en_names_step`), — свои пары (событие
     конторы и матч Pinnacle сопоставлены с одним матчем odds.ru) против чужих (другие матчи Pinnacle ±20 мин): при каком пороге
@@ -8211,6 +8469,8 @@ def en_match_measure(pin, feeds, fls, reg, out):
             if not nm:
                 continue
             yield
+            if (mm.get(e['id']) or 0) < 0:                     # -179: матч программы не из odds.ru — ни своя пара, ни новый
+                continue
             pid = pin_of.get(mm.get(e['id'])) if mm.get(e['id']) else None
             i = bisect.bisect_left(starts, e['startTime'] - 1200)
             others = []
@@ -9374,6 +9634,11 @@ def build_report(con):
            'bet_matches': rows('SELECT * FROM matches WHERE match_id IN (SELECT match_id FROM paper2)'),
            'sofa_log': getattr(getattr(COLLECTOR, 'ext', None), 'sofa_log', []),
            'ext_checks': getattr(COLLECTOR, 'ext_checks', []),
+           'synth': dict(getattr(COLLECTOR, 'synth_stat', None) or {},     # -179: матчи не из списка odds.ru
+                         matches=rows('SELECT * FROM matches WHERE match_id < 0 ORDER BY start_ts DESC LIMIT 300'),
+                         results=rows('SELECT * FROM results WHERE match_id < 0 ORDER BY ts DESC LIMIT 300'),
+                         live=rows("SELECT * FROM bk_scores WHERE match_id < 0 AND part='ft' ORDER BY ts DESC LIMIT 300"),
+                         dups=getattr(COLLECTOR, 'synth_dups', [])),
            'fm_miss': getattr(getattr(COLLECTOR, 'ext', None), 'fm_miss', []),
            # -164: ответы FotMob/Sofascore по видам запроса, свои запросы сайта, переоткрытия страницы FotMob
            'ext_http': getattr(getattr(COLLECTOR, 'ext', None), 'http', {}),
