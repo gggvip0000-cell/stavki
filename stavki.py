@@ -402,6 +402,7 @@ def chance_rel(odds, fair, p_win=None, p_push=0.0):
 PIN_FRESH_SEC = 30
 
 
+UNIVERSE_SLICE = 1.0       # -176: замер матчей суток — не больше 1 с за круг программы (круг 30–60 с), остальное — в следующих
 UNIVERSE_EVERY = 1800      # -176: замер матчей суток (Pinnacle/конторы против списка odds.ru) — раз в 30 мин
 BK_CORNER_TOL = 120        # -173: угловые лайва — не раньше чем за 2 мин до последнего показа счёта матча
 # -175: у Олимпа odds_ts — время снятия цены опросом, у Винлайна — время запуска потока (поток шлёт цену сам): для них
@@ -4555,7 +4556,7 @@ function renderExpr(p0,p){
  const hd=v.hold||{},cl=v.clv||{};
  h+='<div class="st">цены всех ног держались через 90 с: '+(hd.n?hd.ok+' из '+hd.n+' купонов ('+Math.round(100*hd.ok/hd.n)+'%)':'пока не проверено')+
     ' · кф ног лучше закрытия Pinnacle: '+(cl.n?(cl.mean>0?'+':'')+cl.mean+'% по '+cl.n+' ног':'пока нет рассчитанных ног')+'</div>';
- h+=expLine(v.expect,'купоны','купонах');
+ if(v.n)h+=expLine(v.expect,'купоны','купонах');
  if(!v.n)h+='<div class="st">пока ни одного купона — купон собирается, когда у Олимпа одновременно есть '+(PVIEW==='ЭА'?'3 ставки из разных матчей с перевесом от 5%':'2 ставки из разных матчей с перевесом от 8%')+' и свежей ценой</div>';
  // -134 (владелец 26.11: «а это тогда не нужно ведь, я же открываю всё как раньше»): список купонов под таблицей убран —
  // купоны открываются по цифре таблицы (окно popExpr)
@@ -5481,10 +5482,35 @@ class Collector:
     def universe_step(self):
         """-176: раз в 30 мин (`UNIVERSE_EVERY`) — замер `universe_measure` → status.universe (последний и история 48 замеров)"""
         now = time.time()
-        if now - getattr(self, 'uni_ts', 0) < UNIVERSE_EVERY:
+        if getattr(self, 'uni_ts', None) is None:
+            self.uni_ts = now - UNIVERSE_EVERY + 600      # первый замер — через 10 мин после запуска (потоки контор наполнятся)
+        job = getattr(self, 'uni_job', None)
+        if job is not None and now - self.uni_ts > 2 * UNIVERSE_EVERY:
+            job = self.uni_job = None                    # не успел за час — бросить, следующий замер начнётся заново
+            self.uni_drop = getattr(self, 'uni_drop', 0) + 1
+            log('замер матчей суток не успел за час — брошен')
+        if job is None:
+            if now - self.uni_ts < UNIVERSE_EVERY:
+                return
+            self.uni_ts = now
+            with STATE.lock:
+                matches = dict(STATE.matches)
+            job = self.uni_job = {'it': universe_iter(self.pin, self.feeds, matches, now), 'sec': 0.0, 'passes': 0}
+        # главный поток не держим: не больше UNIVERSE_SLICE за круг, остальное — в следующих кругах
+        t0 = time.time()
+        job['passes'] += 1
+        try:
+            while True:                                    # хотя бы один шаг за круг
+                next(job['it'])
+                if time.time() - t0 >= UNIVERSE_SLICE:
+                    break
+            job['sec'] += time.time() - t0
             return
-        self.uni_ts = now
-        u = universe_measure(self.pin, self.feeds, self.matches, now)
+        except StopIteration as e:
+            u = e.value
+        self.uni_job = None
+        u['unmapped']['sec'] = round(job['sec'] + time.time() - t0, 2)
+        u['unmapped']['passes'] = job['passes']
         hist = getattr(self, 'uni_hist', [])
         hist.append([u['ts'], u['oddsru'], u['pinnacle']['n'], u['pinnacle']['mapped'],
                      (u.get('Олимп') or {}).get('n'), (u.get('Олимп') or {}).get('mapped'),
@@ -5494,7 +5520,7 @@ class Collector:
                           ' PARI сопоставлено, Pinnacle без пары в odds.ru, но похоже есть у Олимпа/PARI')
         u['hist'] = self.uni_hist
         with STATE.lock:
-            STATE.status['universe'] = u
+            STATE.universe = u                        # только в отчёт: в /api/state (раз в 3 с каждому окну) не нужен
 
     def load_step(self):
         """-153: сколько ест каждая вкладка программы (раз в 10 мин) → status.load (в отчёт): память скриптов страницы (МБ),
@@ -7967,6 +7993,16 @@ RU_LAT = dict(zip('абвгдеёжзийклмнопрстуфхцчшщъыь�
 
 
 def universe_measure(pin, feeds, matches, now=None, hours=24):
+    """-176: замер целиком (для проверок); в программе — кусками по кругам (`universe_iter`, `Collector.universe_step`)"""
+    it = universe_iter(pin, feeds, matches, now, hours)
+    try:
+        while True:
+            next(it)
+    except StopIteration as e:
+        return e.value
+
+
+def universe_iter(pin, feeds, matches, now=None, hours=24):
     """-176 (владелец 10.12: «упало количество ставок»; только запись): сколько матчей ближайших суток есть у Pinnacle и контор
     и сколько из них сопоставлено со списком odds.ru (в работу программы идут только матчи из этого списка). Для матчей
     Pinnacle без пары в odds.ru — есть ли похожий матч у Олимпа/PARI (русские названия против английских по грубому звучанию
@@ -7987,7 +8023,7 @@ def universe_measure(pin, feeds, matches, now=None, hours=24):
         mm = getattr(f, 'match_map', {})
         out[f.name] = {'n': len(fl), 'mapped': sum(1 for e in fl if mm.get(e['id']))}
         if f.name in ('Олимп', 'PARI'):
-            evs += [(e['startTime'], f.name, e.get('team1') or '', e.get('team2') or '') for e in fl]
+            evs += [(e['startTime'], f.name, lat_key(e.get('team1')), lat_key(e.get('team2'))) for e in fl]
     evs.sort()
     starts = [e[0] for e in evs]
     lg_cnt, lg_bk, near = collections.Counter(), collections.Counter(), collections.Counter()
@@ -7995,15 +8031,20 @@ def universe_measure(pin, feeds, matches, now=None, hours=24):
     for pid, r in reg:
         if pin.match_map.get(pid):
             continue
+        yield                                # здесь круг программы может прерваться и продолжить замер в следующий раз
         lname = (pin.leagues.get(r.get('league')) or {}).get('name', '') or str(r.get('league'))
         lg_cnt[lname] += 1
+        kh, ka = lat_key(r['home']), lat_key(r['away'])
         i = bisect.bisect_left(starts, r['start'] - 1200)
         hit = set()
         while i < len(evs) and evs[i][0] <= r['start'] + 1200:
             _, bk, h, a = evs[i]
-            if bk not in hit and min(lat_sim(h, r['home']), lat_sim(a, r['away'])) >= 0.6:
-                hit.add(bk)
             i += 1
+            if bk in hit:
+                continue
+            # хозяева у Pinnacle и у конторы бывают наоборот — обе ориентации; вторую команду сравниваем, только если сошлась первая
+            if (lat_ksim(h, kh) >= 0.6 and lat_ksim(a, ka) >= 0.6) or (lat_ksim(h, ka) >= 0.6 and lat_ksim(a, kh) >= 0.6):
+                hit.add(bk)
         for bk in hit:
             near[bk] += 1
         if hit:
@@ -8014,7 +8055,8 @@ def universe_measure(pin, feeds, matches, now=None, hours=24):
     out['unmapped'] = {'n': len(reg) - len(mapped), 'like_bk': dict(near),
                        'like_any': sum(lg_bk.values()),
                        'leagues': [[k, n, lg_bk.get(k, 0)] for k, n in lg_cnt.most_common(25)], 'samples': samples}
-    out['cols'] = 'leagues: лига Pinnacle, матчей без пары в odds.ru, из них похоже есть у Олимпа/PARI'
+    out['cols'] = ('leagues: лига Pinnacle, матчей без пары в odds.ru, из них похоже есть у Олимпа/PARI (оценка сверху: одно общее'
+                   ' слово названия, например город, даёт сходство 0.9); sec — сколько секунд круга программы занял замер, passes — за сколько кругов')
     return out
 
 
@@ -8032,7 +8074,11 @@ def lat_key(name):
 
 
 def lat_sim(a, b):
-    a, b = lat_key(a), lat_key(b)
+    return lat_ksim(lat_key(a), lat_key(b))
+
+
+def lat_ksim(a, b):
+    """-176: lat_sim по уже готовым ключам lat_key (замер матчей суток не пересчитывает ключ на каждую пару)"""
     if not a or not b:
         return 0.0
     r = difflib.SequenceMatcher(None, a, b).ratio()
@@ -9112,6 +9158,7 @@ def build_report(con):
     report_prog(25, 'все ставки и журнал цен')
     rep = {'version': VERSION, 'made': now_str(), 'made_ts': time.time(),
            'status': _no_secrets(snap.get('status')),
+           'universe': getattr(STATE, 'universe', None),           # -176: замер матчей суток (в окно не отдаётся)
            'values_now': _no_secrets(snap.get('values')),
            'paper_stats': ps,
            'paper2': rows('SELECT * FROM paper2 ORDER BY id'),

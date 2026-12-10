@@ -79,7 +79,7 @@ class Feed:
 ol = Feed('Олимп', [{'id': 'a', 'team1': 'Спартак Москва', 'team2': 'ЦСКА Москва', 'startTime': NOW + 3600},
                     {'id': 'b', 'team1': 'Бока Хуниорс', 'team2': 'Ривер Плейт', 'startTime': NOW + 7200},
                     {'id': 'c', 'team1': 'Спартак Москва', 'team2': 'ЦСКА Москва', 'startTime': NOW + 3600 * 40}], {'b': 55})
-pari = Feed('PARI', [{'id': 9, 'team1': 'Рубин', 'team2': 'Крылья Советов', 'startTime': NOW + 3600 + 900},
+pari = Feed('PARI', [{'id': 9, 'team1': 'Крылья Советов', 'team2': 'Рубин', 'startTime': NOW + 3600 + 900},   # хозяева наоборот
                      {'id': 10, 'team1': 'Ахмат', 'team2': 'Оренбург', 'startTime': NOW + 3600}], {})
 
 
@@ -99,14 +99,39 @@ assert un['n'] == 4 and un['like_any'] == 2 and un['like_bk'] == {'Олимп': 
 assert un['leagues'] == [['Russia - Premier League', 4, 2]], un['leagues']
 assert sorted(x[1] for x in un['samples']) == ['Rubin Kazan', 'Spartak Moscow'], un['samples']
 
-# universe_step: раз в 30 мин, история
+# universe_step: список матчей — из STATE.matches; первый замер через 10 мин после запуска, дальше раз в 30 мин
+with S.STATE.lock:
+    S.STATE.matches = dict(matches)
 c = S.Collector.__new__(S.Collector)
-c.pin, c.feeds, c.matches = pin, [ol, pari], matches
+c.pin, c.feeds = pin, [ol, pari]
 c.universe_step()
-assert S.STATE.status['universe']['hist'][-1][1:] == [1, 5, 1, 2, 1, 2, 0, 2], S.STATE.status['universe']['hist']
+assert not hasattr(c, 'uni_hist')                             # сразу после запуска — не мерит
+S.time.time = lambda: NOW + 601
+S.UNIVERSE_SLICE = 0                                         # каждый круг — один шаг замера: замер идёт кусками
+n = 0
+while not hasattr(c, 'uni_hist'):
+    c.universe_step(); n += 1
+    assert n < 20
+assert n >= 3, n                                              # 4 матча без пары → несколько кругов
+u3 = S.STATE.universe
+assert u3['unmapped']['passes'] == n and u3['unmapped']['like_any'] == 2, u3['unmapped']
+assert u3['hist'][-1][1:] == [1, 5, 1, 2, 1, 2, 0, 2], u3['hist']
+assert c.uni_job is None
+S.UNIVERSE_SLICE = 1.0
+assert 'universe' not in S.STATE.status                       # в /api/state не уходит
 c.universe_step()
 assert len(c.uni_hist) == 1                                   # раньше 30 мин — не мерит
-S.time.time = lambda: NOW + 1801
+S.time.time = lambda: NOW + 601 + 1801
 c.universe_step()
 assert len(c.uni_hist) == 2
+# замер, не успевший за час, бросается (за 30 мин — ещё нет)
+S.UNIVERSE_SLICE = 0
+T = NOW + 10000
+c.uni_ts, c.uni_job = T, {'it': iter([None] * 1000), 'sec': 0.0, 'passes': 0}
+S.time.time = lambda: T + 1801
+c.universe_step()
+assert c.uni_job is not None and not getattr(c, 'uni_drop', 0) and c.uni_job['passes'] == 1
+S.time.time = lambda: T + 3605
+c.universe_step()                                             # прежний брошен, сразу начат новый
+assert c.uni_drop == 1 and c.uni_ts == T + 3605                # новый замер начат сразу
 print('ВСЁ ОК')
